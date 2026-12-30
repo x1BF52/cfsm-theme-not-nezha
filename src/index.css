@@ -1,5 +1,4 @@
 @import "tailwindcss";
-@import "tw-animate-css";
 
 @custom-variant dark (&:is(.dark *));
 
@@ -280,6 +279,7 @@
   /* 仅在非 solid 材质时启用 backdrop-filter，避免默认实底模式创建多余合成层 */
   :root[data-surface="soft"] .surface-card,
   :root[data-surface="glass"] .surface-card {
+    -webkit-backdrop-filter: blur(var(--surface-blur));
     backdrop-filter: blur(var(--surface-blur));
   }
 }
@@ -290,7 +290,7 @@ html {
 }
 
 /* 统一自定义滚动条 */
-*:not([data-slot='scroll-area-viewport']) {
+* {
   scrollbar-width: thin;
   scrollbar-color: var(--scrollbar-thumb) transparent;
 }

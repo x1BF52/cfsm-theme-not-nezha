@@ -146,6 +146,7 @@ export function useServerDetail(
       fetchServer(id, { signal: controller.signal })
         .then((data) => {
           if (seq !== serverSeqRef.current || controller.signal.aborted) return
+          const isFreshSession = !hasServerRef.current
           lastServerFetchedAtRef.current = Date.now()
           // 同步置位 hasServerRef，彻底消除 HTTP resolve 与 effect 提交之间的微秒级首包缓存窗口
           hasServerRef.current = true
@@ -155,7 +156,7 @@ export function useServerDetail(
               : []
           setServer((prev) => {
             let next =
-              prev && prev.id === data.id
+              !isFreshSession && prev && prev.id === data.id
                 ? mergeServerSnapshot(prev, data)
                 : data
             for (const sample of pending) {
@@ -169,8 +170,7 @@ export function useServerDetail(
         .catch((err: unknown) => {
           if (
             seq !== serverSeqRef.current ||
-            controller.signal.aborted ||
-            (err instanceof Error && err.name === 'AbortError')
+            controller.signal.aborted
           ) {
             return
           }
@@ -304,8 +304,7 @@ export function useServerDetail(
         .catch((err: unknown) => {
           if (
             seq !== historySeqRef.current ||
-            controller.signal.aborted ||
-            (err instanceof Error && err.name === 'AbortError')
+            controller.signal.aborted
           ) {
             return
           }
@@ -336,9 +335,21 @@ export function useServerDetail(
     [id]
   )
 
-  // 首次加载节点详情
+  // 首次加载节点详情；离开 ready 态时清理敏感缓存，防止门禁重检期间闪现旧数据
   React.useEffect(() => {
-    if (!enabled) return
+    if (!enabled) {
+      serverSeqRef.current += 1
+      serverAbortRef.current?.abort()
+      historySeqRef.current += 1
+      historyAbortRef.current?.abort()
+      hasServerRef.current = false
+      lastServerFetchedAtRef.current = 0
+      pendingSamplesRef.current = []
+      pendingHistoryPointsRef.current = []
+      historyCacheRef.current.clear()
+      historyMetaRef.current = { key: '', fetchedAt: null, error: null }
+      return
+    }
     loadServerSnapshot({ silent: false })
     return () => {
       serverSeqRef.current += 1
@@ -494,13 +505,13 @@ export function useServerDetail(
   }, [])
 
   return {
-    server,
-    serverLoading: enabled ? serverLoading : false,
-    serverError,
-    history,
+    server: enabled ? server : null,
+    serverLoading: enabled ? serverLoading : true,
+    serverError: enabled ? serverError : null,
+    history: enabled ? history : [],
     historyLoading,
-    historyError,
-    historyFetchedAt,
+    historyError: enabled ? historyError : null,
+    historyFetchedAt: enabled ? historyFetchedAt : null,
     hours,
     setHours,
     connection,

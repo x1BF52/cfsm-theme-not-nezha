@@ -97,11 +97,14 @@ export function useServers({
       return data
     }
     const now = Date.now()
+    const isFreshSession = lastHttpSyncAtRef.current === 0
     lastHttpSyncAtRef.current = now
     initialRetryCountRef.current = 0
     setInitialRetry(null)
     setSnapshot((prev) => ({
-      servers: mergeServerListSnapshot(prev.servers, data.servers),
+      servers: isFreshSession
+        ? data.servers
+        : mergeServerListSnapshot(prev.servers, data.servers),
       lastSyncAt: now,
     }))
     setStats(data.stats)
@@ -158,7 +161,14 @@ export function useServers({
   )
 
   React.useEffect(() => {
-    if (!enabled) return
+    if (!enabled) {
+      // 离开 ready 态（如触发登录/验证门禁或重检）时中止请求并重置会话游标，避免旧快照泄漏或被合并
+      loadSeqRef.current += 1
+      loadAbortRef.current?.abort()
+      lastHttpSyncAtRef.current = 0
+      serversRef.current = []
+      return
+    }
     initialRetryCountRef.current = 0
     void runLoad(false)
     return () => {
@@ -319,15 +329,15 @@ export function useServers({
   })
 
   return {
-    servers: snapshot.servers,
-    stats,
-    sysConfig,
-    regionStats,
-    loading: enabled ? loading : false,
-    error,
+    servers: enabled ? snapshot.servers : [],
+    stats: enabled ? stats : null,
+    sysConfig: enabled ? sysConfig : undefined,
+    regionStats: enabled ? regionStats : {},
+    loading: enabled ? loading : true,
+    error: enabled ? error : null,
     connection,
     frozenAt,
-    lastSyncAt: snapshot.lastSyncAt,
+    lastSyncAt: enabled ? snapshot.lastSyncAt : null,
     reload: load,
     retryLoad,
     reconnect,

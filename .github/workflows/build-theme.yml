@@ -40,11 +40,11 @@ jobs:
 
       - run: npm ci
 
-      - run: npm test
-
       - run: npm run lint
 
       - run: npm run build
+
+      - run: npm test
 
       - name: Prepare build commit message
         id: release

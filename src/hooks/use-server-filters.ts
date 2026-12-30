@@ -1,7 +1,7 @@
 import * as React from 'react'
-import { useSearchParams } from 'react-router-dom'
 
 import { normalizeRegionCode, normalizeServerGroup } from '@/lib/format'
+import { useSearchParams } from '@/lib/router'
 import {
   sortServers,
   type SortDir,

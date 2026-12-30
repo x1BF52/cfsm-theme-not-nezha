@@ -1,6 +1,13 @@
 import * as React from 'react'
 
-import { fetchConfig, fetchServers, isAuthError, isForbiddenError } from '@/lib/api'
+import {
+  discardAllPreloads,
+  fetchConfig,
+  fetchServers,
+  isAuthError,
+  isForbiddenError,
+  setGatedSessionHint,
+} from '@/lib/api'
 import {
   DEFAULT_EXCHANGE_RATES,
   getDailyExchangeRates,
@@ -27,6 +34,7 @@ interface AppContextValue {
   configLoading: boolean
   configError: string | null
   retryConfig: () => void
+  sessionEpoch: number
   accessState: AccessState
   markAuthRequired: () => void
   markVerificationRequired: () => void
@@ -59,26 +67,67 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [configLoading, setConfigLoading] = React.useState(true)
   const [configError, setConfigError] = React.useState<string | null>(null)
   const [configRetryTick, setConfigRetryTick] = React.useState(0)
+  const [sessionEpoch, setSessionEpoch] = React.useState(0)
+  const sessionEpochRef = React.useRef(0)
   const [accessOverride, setAccessOverride] = React.useState<
     'login-required' | 'verification-required' | null
   >(null)
   const [sysConfig, setSysConfig] = React.useState<SysConfig | undefined>()
   const sysConfigRef = React.useRef<SysConfig | undefined>(undefined)
   const sysConfigPromiseRef = React.useRef<Promise<void> | null>(null)
+  const sysConfigAbortRef = React.useRef<AbortController | null>(null)
   const [prefs, setPrefs] = React.useState<Preferences>(initialPrefs.prefs)
   const [rates, setRates] = React.useState<ExchangeRates>(DEFAULT_EXCHANGE_RATES)
   const hydratedRef = React.useRef(initialPrefs.hasStored)
+  const lastGateRef = React.useRef<'login-required' | 'verification-required' | null>(
+    null
+  )
 
   const accessState: AccessState =
     accessOverride ?? resolveAccessState(config, configLoading)
 
-  const markAuthRequired = React.useCallback(() => {
-    setAccessOverride('login-required')
+  // 递增会话版本并清理旧会话数据/飞行中请求，借 React key 彻底隔离敏感页面状态
+  const resetSession = React.useCallback(() => {
+    sessionEpochRef.current += 1
+    setSessionEpoch(sessionEpochRef.current)
+    sysConfigAbortRef.current?.abort()
+    sysConfigAbortRef.current = null
+    sysConfigPromiseRef.current = null
+    sysConfigRef.current = undefined
+    setSysConfig(undefined)
+    setConfig(null)
   }, [])
 
-  const markVerificationRequired = React.useCallback(() => {
-    setAccessOverride('verification-required')
+  // 若站点处于登录/验证门禁，立即中止并丢弃未消费的首屏并发预取（如 /api/servers）
+  React.useEffect(() => {
+    if (
+      accessState === 'login-required' ||
+      accessState === 'verification-required'
+    ) {
+      lastGateRef.current = accessState
+      discardAllPreloads()
+    }
+  }, [accessState])
+
+  React.useEffect(() => {
+    return () => {
+      sysConfigAbortRef.current?.abort()
+    }
   }, [])
+
+  const markAuthRequired = React.useCallback(() => {
+    lastGateRef.current = 'login-required'
+    setGatedSessionHint(true)
+    resetSession()
+    setAccessOverride('login-required')
+  }, [resetSession])
+
+  const markVerificationRequired = React.useCallback(() => {
+    lastGateRef.current = 'verification-required'
+    setGatedSessionHint(true)
+    resetSession()
+    setAccessOverride('verification-required')
+  }, [resetSession])
 
   const updateSysConfig = React.useCallback((next: SysConfig | undefined) => {
     sysConfigRef.current = next
@@ -89,37 +138,60 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const ensureSysConfig = React.useCallback(() => {
     if (accessState !== 'ready') return
     if (sysConfigRef.current !== undefined || sysConfigPromiseRef.current) return
-    const p = fetchServers()
+    const epoch = sessionEpochRef.current
+    const controller = new AbortController()
+    sysConfigAbortRef.current = controller
+    const p = fetchServers({ signal: controller.signal })
       .then((data) => {
+        if (controller.signal.aborted || epoch !== sessionEpochRef.current) {
+          return
+        }
         if (data.sysConfig !== undefined) {
           sysConfigRef.current = data.sysConfig
           setSysConfig(data.sysConfig)
         }
       })
       .catch((err: unknown) => {
+        if (controller.signal.aborted || epoch !== sessionEpochRef.current) {
+          return
+        }
         if (isAuthError(err)) {
-          setAccessOverride('login-required')
+          markAuthRequired()
         } else if (isForbiddenError(err)) {
-          setAccessOverride('verification-required')
+          markVerificationRequired()
         }
       })
       .finally(() => {
-        sysConfigPromiseRef.current = null
+        if (sysConfigPromiseRef.current === p) {
+          sysConfigPromiseRef.current = null
+        }
+        if (sysConfigAbortRef.current === controller) {
+          sysConfigAbortRef.current = null
+        }
       })
     sysConfigPromiseRef.current = p
-  }, [accessState])
+  }, [accessState, markAuthRequired, markVerificationRequired])
 
   const retryConfig = React.useCallback(() => {
+    // 门禁重检期间递增会话版本并清空旧授权配置与 sysConfig，强制先进入 checking 状态
+    resetSession()
     setAccessOverride(null)
     setConfigLoading(true)
     setConfigRetryTick((n) => n + 1)
-  }, [])
+  }, [resetSession])
 
   React.useEffect(() => {
     const controller = new AbortController()
     fetchConfig({ signal: controller.signal })
       .then((data) => {
         if (!controller.signal.aborted) {
+          const isGated =
+            data.is_public === false || data.turnstile_enabled === true
+          setGatedSessionHint(isGated)
+          const nextAccess = resolveAccessState(data, false)
+          if (nextAccess === 'ready') {
+            lastGateRef.current = null
+          }
           setConfig(data)
           setConfigError(null)
           setAccessOverride(null)
@@ -128,10 +200,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       .catch((err: unknown) => {
         if (!controller.signal.aborted) {
           if (isAuthError(err)) {
-            setAccessOverride('login-required')
+            markAuthRequired()
           } else if (isForbiddenError(err)) {
-            setAccessOverride('verification-required')
+            markVerificationRequired()
           } else {
+            // 若此前处于鉴权门禁，重检网络失败时维持门禁，绝不降级放行旧数据
+            if (lastGateRef.current) {
+              setAccessOverride(lastGateRef.current)
+            }
             setConfigError(err instanceof Error ? err.message : String(err))
           }
         }
@@ -142,7 +218,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         }
       })
     return () => controller.abort()
-  }, [configRetryTick])
+  }, [configRetryTick, markAuthRequired, markVerificationRequired])
 
   React.useEffect(() => {
     let cancelled = false
@@ -217,7 +293,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
   }, [prefs.mode, prefs.accent, prefs.surface])
 
-  // 跟随系统模式
+  // 跟随系统模式（兼容旧版 Safari MediaQueryList.addListener）
   React.useEffect(() => {
     if (prefs.mode !== 'system') return
     const mq = window.matchMedia('(prefers-color-scheme: dark)')
@@ -225,8 +301,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       document.documentElement.classList.toggle('dark', mq.matches)
       syncThemeColor(mq.matches)
     }
-    mq.addEventListener('change', apply)
-    return () => mq.removeEventListener('change', apply)
+    if (typeof mq.addEventListener === 'function') {
+      mq.addEventListener('change', apply)
+      return () => mq.removeEventListener('change', apply)
+    }
+    mq.addListener(apply)
+    return () => mq.removeListener(apply)
   }, [prefs.mode])
 
   const visibility = React.useMemo(
@@ -271,6 +351,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       configLoading,
       configError,
       retryConfig,
+      sessionEpoch,
       accessState,
       markAuthRequired,
       markVerificationRequired,
@@ -288,6 +369,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       configLoading,
       configError,
       retryConfig,
+      sessionEpoch,
       accessState,
       markAuthRequired,
       markVerificationRequired,

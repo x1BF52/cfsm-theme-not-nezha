@@ -9,8 +9,8 @@
       name="description"
       content="Not Nezha — A minimal, calm theme for CF-Server-Monitor"
     />
-    <!-- 跨域 / 静态部署时取消注释并填写 Worker 地址 -->
-    <!-- <meta name="apiBase" content="https://status.example.com" /> -->
+    <!-- 跨域 / 静态部署时填入 Worker 地址；官方 Worker 配置 API_BASE 时会就地替换本标签 -->
+    <meta name="apiBase" content="" />
     <title>Not Nezha</title>
     <script>
       ;(function () {
@@ -35,6 +35,135 @@
           if (meta) meta.setAttribute('content', dark ? '#141414' : '#ffffff')
         } catch (e) {
           /* ignore storage access errors */
+        }
+        try {
+          if (typeof fetch !== 'function') return
+          var metaEl = document.querySelector('meta[name="apiBase"]')
+          var rawMeta = metaEl ? metaEl.getAttribute('content') || '' : ''
+          var bases = rawMeta
+            .split(',')
+            .map(function (s) {
+              return s.trim().replace(/\/+$/, '')
+            })
+            .filter(function (s) {
+              return /^https?:\/\//i.test(s)
+            })
+          var base =
+            bases.length > 0
+              ? bases[0]
+              : window.location.origin.replace(/\/+$/, '')
+          var readKey = function (k) {
+            try {
+              return (localStorage.getItem(k) || '').trim()
+            } catch (e) {
+              return ''
+            }
+          }
+          var readSession = function (k) {
+            try {
+              return (sessionStorage.getItem(k) || '').trim()
+            } catch (e) {
+              return ''
+            }
+          }
+          var jwt = readKey('jwt_token')
+          var tt = readKey('turnstile_token')
+          var tv = readKey('turnstile_verified')
+          var headers = { Accept: 'application/json' }
+          if (jwt) headers.Authorization = 'Bearer ' + jwt
+          if (tt) headers['X-Turnstile-Token'] = tt
+          if (tv) headers['X-Turnstile-Verified'] = tv
+          var auth = jwt + '\n' + tt + '\n' + tv
+          var store = (window.__CFSM_PRELOAD__ = Object.create(null))
+          var preload = function (path) {
+            var ac =
+              typeof AbortController === 'function'
+                ? new AbortController()
+                : null
+            var timedOut = false
+            var timer = setTimeout(function () {
+              timedOut = true
+              if (ac) ac.abort()
+            }, 15000)
+            var entry
+            var cleanupTimer = setTimeout(function () {
+              if (store[path] === entry) {
+                if (ac) ac.abort()
+                delete store[path]
+              }
+            }, 25000)
+            var finish = function (resObj) {
+              clearTimeout(timer)
+              if (entry) entry.settled = true
+              return resObj
+            }
+            var promise = fetch(base + path, {
+              headers: headers,
+              cache: 'no-store',
+              signal: ac ? ac.signal : undefined,
+            }).then(
+              function (res) {
+                if (!res.ok) {
+                  return finish({ ok: false, status: res.status })
+                }
+                return res.json().then(
+                  function (data) {
+                    return finish({ ok: true, data: data })
+                  },
+                  function (err) {
+                    return finish(
+                      timedOut
+                        ? { ok: false, timedOut: true }
+                        : { ok: false, error: err }
+                    )
+                  }
+                )
+              },
+              function (err) {
+                return finish(
+                  timedOut
+                    ? { ok: false, timedOut: true }
+                    : { ok: false, error: err }
+                )
+              }
+            )
+            entry = {
+              base: base,
+              auth: auth,
+              createdAt: Date.now(),
+              settled: false,
+              abort: function () {
+                clearTimeout(timer)
+                clearTimeout(cleanupTimer)
+                if (ac) ac.abort()
+              },
+              promise: promise,
+            }
+            store[path] = entry
+          }
+          preload('/api/config')
+          // 若本会话已知站点开启门禁且当前无凭证，跳过数据预取，避免无效请求
+          var gatedHint = readSession('cfsm-gated') === '1'
+          if (gatedHint && !jwt && !tv) return
+          var hash = window.location.hash || ''
+          var pathPart = (hash.charAt(0) === '#' ? hash.slice(1) : hash).split(
+            '?'
+          )[0]
+          if (pathPart && pathPart.charAt(0) !== '/') pathPart = '/' + pathPart
+          var detailMatch = /^\/server\/([^/]+)\/?$/.exec(pathPart)
+          if (detailMatch && detailMatch[1]) {
+            var id = detailMatch[1]
+            try {
+              id = decodeURIComponent(id)
+            } catch (e) {
+              /* keep raw */
+            }
+            preload('/api/server?id=' + encodeURIComponent(id))
+          } else {
+            preload('/api/servers')
+          }
+        } catch (e) {
+          /* ignore preload errors */
         }
       })()
     </script>

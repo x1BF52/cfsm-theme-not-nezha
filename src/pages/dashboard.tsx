@@ -510,7 +510,7 @@ export function Dashboard() {
                       </DropdownMenuTrigger>
                       <DropdownMenuContent
                         align="start"
-                        className="max-h-64 overflow-y-auto"
+                        className="max-h-[min(16rem,var(--dd-max-h,16rem))] overflow-y-auto"
                       >
                         <DropdownMenuItem onClick={() => setGroup(null)}>
                           全部分组（{servers.length}）
@@ -592,7 +592,7 @@ export function Dashboard() {
                       </DropdownMenuTrigger>
                       <DropdownMenuContent
                         align="start"
-                        className="max-h-64 overflow-y-auto"
+                        className="max-h-[min(16rem,var(--dd-max-h,16rem))] overflow-y-auto"
                       >
                         <DropdownMenuItem onClick={() => setRegion(null)}>
                           全部地区（{groupScopedServers.length}）

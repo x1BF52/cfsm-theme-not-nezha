@@ -1,6 +1,6 @@
 import * as React from 'react'
 import { Globe } from 'lucide-react'
-import { Link } from 'react-router-dom'
+import { Link } from '@/lib/router'
 
 import { ServerGroupTag } from '@/components/server-group-tag'
 import { MetricBar } from '@/components/metric-bar'

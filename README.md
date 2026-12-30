@@ -133,7 +133,7 @@ CF-Server-Monitor 的 `/admin` 使用官方内置管理页面，不会随前台�
 
 如果你希望前后端分离托管，只需两步：
 
-1. 打开 [`index.html`](./index.html)，取消 `<meta name="apiBase">` 的注释并填入你的 Worker 地址（支持英文逗号分隔多个备用源自动故障切换）：
+1. 打开 [`index.html`](./index.html)，在 `<meta name="apiBase" content="" />` 的 `content` 中填入你的 Worker 地址（支持英文逗号分隔多个备用源自动故障切换）：
    ```html
    <meta name="apiBase" content="https://status.example.com" />
    ```
@@ -148,7 +148,7 @@ CF-Server-Monitor 的 `/admin` 使用官方内置管理页面，不会随前台�
 ```bash
 npm install      # 安装依赖
 npm run dev      # 启动本地开发服务器
-npm test         # 运行 38 项核心模块单元测试
+npm test         # 运行核心模块单元测试
 npm run lint     # 运行 oxlint 静态检查
 npm run build    # TypeScript 类型检查 + Vite 生产构建
 ```

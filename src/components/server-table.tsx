@@ -1,6 +1,6 @@
 import * as React from 'react'
 import { ArrowDown, ArrowUp, ArrowUpDown } from 'lucide-react'
-import { Link, useNavigate } from 'react-router-dom'
+import { Link, useNavigate } from '@/lib/router'
 
 import { ServerGroupTag } from '@/components/server-group-tag'
 import { Badge } from '@/components/ui/badge'

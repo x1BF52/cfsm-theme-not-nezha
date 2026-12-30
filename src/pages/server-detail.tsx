@@ -8,7 +8,7 @@ import {
   RefreshCw,
 } from 'lucide-react'
 import * as React from 'react'
-import { useLocation, useNavigate, useParams } from 'react-router-dom'
+import { useLocation, useNavigate } from '@/lib/router'
 
 import { AccessGate } from '@/components/access-gate'
 import { DetailSkeleton } from '@/components/detail-skeleton'
@@ -136,8 +136,7 @@ function DetailRow({
   )
 }
 
-export function ServerDetail() {
-  const { id } = useParams<{ id: string }>()
+export function ServerDetail({ id }: { id: string }) {
   if (!id) return null
   return <ServerDetailContent key={id} id={id} />
 }
@@ -290,50 +289,51 @@ function ServerDetailContent({ id }: { id: string }) {
   }
 
   if (!server) {
-    if (serverError) {
-      return (
-        <div className="mx-auto w-full max-w-5xl px-3.5 py-4 sm:px-6 sm:py-6 lg:px-8">
-          <header className="mb-4 flex items-center justify-between gap-2 py-1">
-            <Button
-              variant="ghost"
-              size="sm"
-              className="-ml-2 h-8 gap-1.5 px-2 text-muted-foreground hover:text-foreground"
-              onClick={handleBack}
-            >
-              <ArrowLeft className="size-4" />
-              <span>返回</span>
-            </Button>
-            <HeaderActions />
-          </header>
-
-          <div
-            role="alert"
-            className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-destructive/40 bg-destructive/5 p-4 text-sm text-destructive"
+    if (serverLoading && !serverError) return <DetailSkeleton />
+    return (
+      <div className="mx-auto w-full max-w-5xl px-3.5 py-4 sm:px-6 sm:py-6 lg:px-8">
+        <header className="mb-4 flex items-center justify-between gap-2 py-1">
+          <Button
+            variant="ghost"
+            size="sm"
+            className="-ml-2 h-8 gap-1.5 px-2 text-muted-foreground hover:text-foreground"
+            onClick={handleBack}
           >
-            <span>节点信息加载失败：{serverError}</span>
-            <div className="flex items-center gap-2">
-              <Button variant="outline" size="sm" onClick={handleBack}>
-                返回列表
-              </Button>
-              <Button size="sm" onClick={retryServer}>
-                <RefreshCw className="size-3.5" />
-                重试
-              </Button>
-            </div>
+            <ArrowLeft className="size-4" />
+            <span>返回</span>
+          </Button>
+          <HeaderActions />
+        </header>
+
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-destructive/40 bg-destructive/5 p-4 text-sm text-destructive"
+        >
+          <span>
+            {serverError
+              ? `节点信息加载失败：${serverError}`
+              : '未能获取节点信息，请重试。'}
+          </span>
+          <div className="flex items-center gap-2">
+            <Button variant="outline" size="sm" onClick={handleBack}>
+              返回列表
+            </Button>
+            <Button size="sm" onClick={retryServer}>
+              <RefreshCw className="size-3.5" />
+              重试
+            </Button>
           </div>
-          <Footer
-            version={config?.version}
-            text={
-              typeof config?.theme_options?.footer === 'string'
-                ? config.theme_options.footer
-                : ''
-            }
-          />
         </div>
-      )
-    }
-    if (serverLoading) return <DetailSkeleton />
-    return null
+        <Footer
+          version={config?.version}
+          text={
+            typeof config?.theme_options?.footer === 'string'
+              ? config.theme_options.footer
+              : ''
+          }
+        />
+      </div>
+    )
   }
 
   const cpu =
@@ -759,7 +759,11 @@ function ServerDetailContent({ id }: { id: string }) {
                 </CardTitle>
               </CardHeader>
               <CardContent className="px-4 sm:px-5">
-                <ScrollArea className="max-h-72">
+                <ScrollArea
+                  className="max-h-72 rounded-md"
+                  role="region"
+                  aria-label="断线记录列表"
+                >
                   <div className="space-y-2 pr-1">
                     {outageAnalysis.outages.map((o, i) => (
                       <div
