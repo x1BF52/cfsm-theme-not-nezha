@@ -46,6 +46,26 @@ describe('history-rollup', () => {
     // Empty history falls back to expected interval (or 0 when unknown)
     assert.equal(resolveHistoryBucketMs([], 180_000, 3_600_000), 180_000)
     assert.equal(resolveHistoryBucketMs([], undefined, 3_600_000), 0)
+
+    // When /api/history resolves before /api/server (expected=0), short windows MUST NOT clamp 180s down to 10s/60s
+    const healthy10m = Array.from({ length: 4 }, (_, i) => ({
+      timestamp: baseTs + i * 180_000,
+    }))
+    assert.equal(resolveHistoryBucketMs(healthy10m, 0, 600_000), 180_000)
+    assert.equal(resolveHistoryBucketMs(healthy, 0, 3_600_000), 180_230)
+
+    // Fast node (5s) with a 55m outage on 1h must fall back to 5s (not 60s)
+    assert.equal(resolveHistoryBucketMs(outageSparse, 5_000, 3_600_000), 5_000)
+
+    // 6h window with a 4h outage must fall back to report_interval (180s), not 6m
+    const outage6h = [
+      { timestamp: baseTs },
+      { timestamp: baseTs + 4 * 3_600_000 },
+    ]
+    assert.equal(
+      resolveHistoryBucketMs(outage6h, 180_000, 6 * 3_600_000),
+      180_000
+    )
   })
 
   it('aggregates bucket metrics matching upstream D1 avg/max/latest policy', () => {
@@ -265,7 +285,7 @@ describe('history-rollup', () => {
       { timestamp: startTs + 180_000, cpu: 13 },
     ]
 
-    // Periodic agent (no sub-interval wss): early point (< 0.8 * 180s) ignored, on-schedule point emitted
+    // Periodic agent (no sub-interval wss): chain openSamples realistically so early jitter is NOT averaged with next period
     const earlyPeriodic = rollupLiveHistory(
       d1Rows,
       [],
@@ -275,14 +295,44 @@ describe('history-rollup', () => {
     assert.equal(earlyPeriodic.hasMatureTail, false)
 
     const onSchedulePeriodic = rollupLiveHistory(
-      d1Rows,
-      [],
+      earlyPeriodic.baseData,
+      earlyPeriodic.openSamples,
       [{ timestamp: startTs + 360_000, cpu: 15 }],
       { baseBucketMs: 180_000, expectedIntervalMs: 180_000 }
     )
     assert.equal(onSchedulePeriodic.hasMatureTail, true)
     assert.equal(onSchedulePeriodic.displayData.length, 3)
     assert.equal(onSchedulePeriodic.displayData[2]?.cpu, 15)
+
+    // Periodic agent reporting every 180_000ms against slightly drifted 180_230ms bucketMs must NEVER merge pairs
+    let pBase: HistoryPoint[] = [
+      { timestamp: startTs, cpu: 10 },
+      { timestamp: startTs + 180_230, cpu: 10 },
+    ]
+    let pOpen: HistoryPoint[] = []
+    let pHighFreq = false
+    const lastP = startTs + 180_230
+    for (const [step, val] of [
+      [1, 11],
+      [2, 22],
+      [3, 33],
+    ] as const) {
+      const r = rollupLiveHistory(
+        pBase,
+        pOpen,
+        [{ timestamp: lastP + step * 180_000, cpu: val }],
+        {
+          baseBucketMs: 180_230,
+          expectedIntervalMs: 180_000,
+          observedHighFreq: pHighFreq,
+        }
+      )
+      pBase = r.baseData
+      pOpen = r.openSamples
+      pHighFreq = r.observedHighFreq
+      assert.equal(r.displayData.length, 2 + step)
+      assert.equal(r.displayData[r.displayData.length - 1]?.cpu, val)
+    }
 
     // Fast-reporting node (5s <= 15s): immediate passthrough
     const fastD1: HistoryPoint[] = [
@@ -299,13 +349,15 @@ describe('history-rollup', () => {
     assert.equal(fastRes.displayData.length, 3)
     assert.equal(fastRes.openSamples.length, 0)
 
-    // Open-bucket memory cap preserves span and bounds sample count
+    // Open-bucket memory cap preserves span AND MAX_NUMERIC_FIELDS peaks
     const hugeBucketMs = 3_000_000
+    const peakIndex = 777
     const flood: HistoryPoint[] = Array.from(
       { length: MAX_OPEN_BUCKET_SAMPLES + 500 },
       (_, i) => ({
         timestamp: startTs + 200_000 + i * 1_000,
         cpu: 5,
+        net_in_speed: i === peakIndex ? 999_999 : 100,
       })
     )
     const floodRes = rollupLiveHistory(d1Rows, [], flood, {
@@ -320,5 +372,127 @@ describe('history-rollup', () => {
       flood[flood.length - 1]?.timestamp
     )
     assert.equal(floodRes.hasMatureTail, true)
+    assert.equal(
+      floodRes.displayData[floodRes.displayData.length - 1]?.net_in_speed,
+      999_999
+    )
+    assert.ok(
+      floodRes.openSamples.some((s) => s.net_in_speed === 999_999),
+      'pinned max peak sample must survive open-bucket thinning'
+    )
+  })
+
+  it('recovers cleanly when 2s WSS degrades to periodic single-point reports and rejects rogue future timestamps', () => {
+    const startTs = 1_798_800_000_000
+    let baseData: HistoryPoint[] = [
+      { timestamp: startTs, cpu: 1 },
+      { timestamp: startTs + 180_000, cpu: 1 },
+    ]
+    let openSamples: HistoryPoint[] = []
+    let observedHighFreq = true
+    const lastD1 = startTs + 180_000
+
+    // WSS schedule paused: server still reports wss_report_interval=2s in config,
+    // but only single periodic reports arrive every 180s
+    const c1 = rollupLiveHistory(
+      baseData,
+      openSamples,
+      [{ timestamp: lastD1 + 180_000, cpu: 11 }],
+      {
+        windowMs: 3_600_000,
+        baseBucketMs: 180_000,
+        expectedIntervalMs: 180_000,
+        wssIntervalMs: 2_000,
+        observedHighFreq,
+      }
+    )
+    // Cycle 1 held defensively in case 2s ticks follow immediately
+    assert.equal(c1.hasMatureTail, false)
+    baseData = c1.baseData
+    openSamples = c1.openSamples
+    observedHighFreq = c1.observedHighFreq
+
+    // Cycle 2 arrives 180s later with no 2s sub-samples -> proves periodic mode, flushes c1 AND displays c2
+    const c2 = rollupLiveHistory(
+      baseData,
+      openSamples,
+      [{ timestamp: lastD1 + 360_000, cpu: 12 }],
+      {
+        windowMs: 3_600_000,
+        baseBucketMs: 180_000,
+        expectedIntervalMs: 180_000,
+        wssIntervalMs: 2_000,
+        observedHighFreq,
+      }
+    )
+    assert.equal(c2.baseChanged, true)
+    assert.equal(c2.hasMatureTail, true)
+    assert.equal(c2.observedHighFreq, false)
+    assert.deepEqual(
+      c2.displayData.map((p) => p.cpu),
+      [1, 1, 11, 12]
+    )
+    baseData = c2.baseData
+    openSamples = c2.openSamples
+    observedHighFreq = c2.observedHighFreq
+
+    // Cycle 3 continues smoothly
+    const c3 = rollupLiveHistory(
+      baseData,
+      openSamples,
+      [{ timestamp: lastD1 + 540_000, cpu: 13 }],
+      {
+        windowMs: 3_600_000,
+        baseBucketMs: 180_000,
+        expectedIntervalMs: 180_000,
+        wssIntervalMs: 2_000,
+        observedHighFreq,
+      }
+    )
+    assert.deepEqual(
+      c3.displayData.map((p) => p.cpu),
+      [1, 1, 11, 12, 13]
+    )
+    baseData = c3.baseData
+    openSamples = c3.openSamples
+    observedHighFreq = c3.observedHighFreq
+
+    // When 2s WSS resumes, high-freq protection re-engages immediately
+    const resumed = rollupLiveHistory(
+      baseData,
+      openSamples,
+      [
+        { timestamp: lastD1 + 720_000, cpu: 0.5 },
+        { timestamp: lastD1 + 722_000, cpu: 0 },
+      ],
+      {
+        windowMs: 3_600_000,
+        baseBucketMs: 180_000,
+        expectedIntervalMs: 180_000,
+        wssIntervalMs: 2_000,
+        observedHighFreq,
+      }
+    )
+    assert.equal(resumed.observedHighFreq, true)
+    assert.equal(resumed.hasMatureTail, false)
+    assert.deepEqual(
+      resumed.displayData.map((p) => p.cpu),
+      [1, 1, 11, 12, 13]
+    )
+
+    // Rogue future timestamp (> maxTimestamp) must be dropped without wiping D1 history
+    const futureRes = rollupLiveHistory(
+      baseData,
+      [],
+      [{ timestamp: lastD1 + 10 * 3_600_000, cpu: 99 }],
+      {
+        windowMs: 3_600_000,
+        baseBucketMs: 180_000,
+        expectedIntervalMs: 180_000,
+        maxTimestamp: lastD1 + 900_000,
+      }
+    )
+    assert.equal(futureRes.displayData, baseData)
+    assert.equal(futureRes.openSamples.length, 0)
   })
 })

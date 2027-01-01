@@ -11,6 +11,7 @@ import {
   isForbiddenError,
 } from '@/lib/api'
 import {
+  MAX_FUTURE_TIMESTAMP_SKEW_MS,
   resolveHistoryBucketMs,
   rollupLiveHistory,
 } from '@/lib/history-rollup'
@@ -35,6 +36,7 @@ interface HistorySnapshot {
 }
 
 interface CachedHistoryEntry {
+  hours: number
   baseData: HistoryPoint[]
   displayData: HistoryPoint[]
   httpWatermarkTs: number
@@ -42,7 +44,10 @@ interface CachedHistoryEntry {
   openSamples: HistoryPoint[]
   observedHighFreq: boolean
   hasMatureTail: boolean
-  fetchedAt: number
+  /** 最近一次 HTTP /api/history 成功时间：专用于缓存 TTL 判定，绝不被 WS 实时提交续期 */
+  httpFetchedAt: number
+  /** 最近一次数据展示更新时间（HTTP 成功或成熟桶提交） */
+  updatedAt: number
 }
 
 interface UseServerDetailOptions {
@@ -107,8 +112,11 @@ export function useServerDetail(
   const historyCacheRef = React.useRef<Map<string, CachedHistoryEntry>>(
     new Map()
   )
-  // HTTP 历史请求飞行期间暂存的 WS 实时点，返回后按同口径聚合入曲线（容纳 >=2 轮 90 样本批次）
-  const pendingHistoryPointsRef = React.useRef<HistoryPoint[]>([])
+  // HTTP 历史请求飞行期间按当前目标窗口暂存的 WS 实时点，避免跨窗口错配或泄漏
+  const pendingHistoryRef = React.useRef<{
+    key: string
+    points: HistoryPoint[]
+  }>({ key: '', points: [] })
   const reportIntervalMsRef = React.useRef(0)
   const wssIntervalMsRef = React.useRef(0)
   const hasServerRef = React.useRef(false)
@@ -160,18 +168,36 @@ export function useServerDetail(
           if (seq !== serverSeqRef.current || controller.signal.aborted) return
           const isFreshSession = !hasServerRef.current
           lastServerFetchedAtRef.current = Date.now()
-          reportIntervalMsRef.current =
+          const nextReportIntervalMs =
             typeof data.report_interval === 'number' &&
             Number.isFinite(data.report_interval) &&
             data.report_interval > 0
               ? data.report_interval * 1000
               : 0
+          reportIntervalMsRef.current = nextReportIntervalMs
           wssIntervalMsRef.current =
             typeof data.wss_report_interval === 'number' &&
             Number.isFinite(data.wss_report_interval) &&
             data.wss_report_interval > 0
               ? data.wss_report_interval * 1000
               : 0
+          // 若 /api/history 先于 /api/server 返回，补齐已缓存短窗的权威上报周期步长
+          if (nextReportIntervalMs > 0 && historyCacheRef.current.size > 0) {
+            for (const [cacheKey, entry] of historyCacheRef.current.entries()) {
+              if (entry.hours > 24) continue
+              const recomputed = resolveHistoryBucketMs(
+                entry.baseData,
+                nextReportIntervalMs,
+                entry.hours * 3_600_000
+              )
+              if (recomputed > 0 && recomputed !== entry.bucketMs) {
+                historyCacheRef.current.set(cacheKey, {
+                  ...entry,
+                  bucketMs: recomputed,
+                })
+              }
+            }
+          }
           // 同步置位 hasServerRef，彻底消除 HTTP resolve 与 effect 提交之间的微秒级首包缓存窗口
           hasServerRef.current = true
           const pending =
@@ -231,14 +257,15 @@ export function useServerDetail(
       const now = Date.now()
       const meta = historyMetaRef.current
 
-      // 同窗口仍在 TTL 内且无错：复用当前快照，并同步可能因切窗取消而滞后的 tick
+      // 同窗口仍在 HTTP 快照 TTL 内且无错：复用当前快照，并同步可能因切窗取消而滞后的 tick
+      const activeCached = historyCacheRef.current.get(targetKey)
       if (
         !force &&
         meta.key === targetKey &&
         !meta.error &&
-        meta.fetchedAt !== null &&
-        now >= meta.fetchedAt &&
-        now - meta.fetchedAt < ttl
+        activeCached &&
+        now >= activeCached.httpFetchedAt &&
+        now - activeCached.httpFetchedAt < ttl
       ) {
         if (options.tick !== undefined) {
           const seq = historySeqRef.current
@@ -252,14 +279,26 @@ export function useServerDetail(
         return
       }
 
-      // 切换回刚看过的历史窗口且仍在内存缓存 TTL 内：跳过 D1 查询，通过微任务提交复用缓存
-      const cached = !force ? historyCacheRef.current.get(targetKey) : undefined
-      if (cached && now - cached.fetchedAt < ttl) {
+      // 切换回刚看过的历史窗口且仍在 HTTP 快照 TTL 内（且非当前报错状态）：跳过 D1 查询直接复用
+      const cached = !force ? activeCached : undefined
+      if (
+        cached &&
+        (meta.key !== targetKey || !meta.error) &&
+        now >= cached.httpFetchedAt &&
+        now - cached.httpFetchedAt < ttl
+      ) {
         historyAbortRef.current?.abort()
         const seq = ++historySeqRef.current
         let nextEntry = cached
-        if (targetHours <= 24 && pendingHistoryPointsRef.current.length > 0) {
-          const buffered = pendingHistoryPointsRef.current.splice(0)
+        if (targetHours > 24) {
+          if (pendingHistoryRef.current.points.length > 0) {
+            pendingHistoryRef.current = { key: '', points: [] }
+          }
+        } else if (
+          pendingHistoryRef.current.key === targetKey &&
+          pendingHistoryRef.current.points.length > 0
+        ) {
+          const buffered = pendingHistoryRef.current.points.splice(0)
           const windowMs = targetHours * 3_600_000
           const rolled = rollupLiveHistory(
             cached.baseData,
@@ -271,12 +310,13 @@ export function useServerDetail(
               expectedIntervalMs: reportIntervalMsRef.current,
               wssIntervalMs: wssIntervalMsRef.current,
               observedHighFreq: cached.observedHighFreq,
+              maxTimestamp: Date.now() + MAX_FUTURE_TIMESTAMP_SKEW_MS,
             }
           )
           const updatedAt =
             rolled.baseChanged || rolled.hasMatureTail || cached.hasMatureTail
               ? Date.now()
-              : cached.fetchedAt
+              : cached.updatedAt
           nextEntry = {
             ...cached,
             baseData: rolled.baseData,
@@ -284,18 +324,19 @@ export function useServerDetail(
             openSamples: rolled.openSamples,
             observedHighFreq: rolled.observedHighFreq,
             hasMatureTail: rolled.hasMatureTail,
-            fetchedAt: updatedAt,
+            updatedAt,
           }
           historyCacheRef.current.set(targetKey, nextEntry)
         }
         queueMicrotask(() => {
           if (seq !== historySeqRef.current) return
+          const latest = historyCacheRef.current.get(targetKey) ?? nextEntry
           historyStateKeyRef.current = targetKey
           setHistoryState({
             key: targetKey,
             tick: targetTick,
-            data: nextEntry.displayData,
-            fetchedAt: nextEntry.fetchedAt,
+            data: latest.displayData,
+            fetchedAt: latest.updatedAt,
             error: null,
           })
         })
@@ -327,8 +368,9 @@ export function useServerDetail(
 
           if (targetHours <= 24) {
             const buffered =
-              pendingHistoryPointsRef.current.length > 0
-                ? pendingHistoryPointsRef.current.splice(0)
+              pendingHistoryRef.current.key === targetKey &&
+              pendingHistoryRef.current.points.length > 0
+                ? pendingHistoryRef.current.points.splice(0)
                 : []
             // 仅保留严格晚于本次 D1 快照且原本来自 WS 聚合归档的已完成桶，防止旧 D1 点回灌或覆盖均值
             const prevClosedLive = prevEntry
@@ -353,8 +395,10 @@ export function useServerDetail(
               expectedIntervalMs: reportIntervalMsRef.current,
               wssIntervalMs: wssIntervalMsRef.current,
               observedHighFreq: prevEntry?.observedHighFreq ?? false,
+              maxTimestamp: fetchedAt + MAX_FUTURE_TIMESTAMP_SKEW_MS,
             })
             nextEntry = {
+              hours: targetHours,
               baseData: rolled.baseData,
               displayData: rolled.displayData,
               httpWatermarkTs,
@@ -362,10 +406,16 @@ export function useServerDetail(
               openSamples: rolled.openSamples,
               observedHighFreq: rolled.observedHighFreq,
               hasMatureTail: rolled.hasMatureTail,
-              fetchedAt,
+              httpFetchedAt: fetchedAt,
+              updatedAt: fetchedAt,
             }
           } else {
+            // 切入 >24h 静态窗口时清掉飞行缓冲，防止陈旧实时点泄漏回后续短窗
+            if (pendingHistoryRef.current.points.length > 0) {
+              pendingHistoryRef.current = { key: '', points: [] }
+            }
             nextEntry = {
+              hours: targetHours,
               baseData: httpRows,
               displayData: httpRows,
               httpWatermarkTs,
@@ -373,7 +423,8 @@ export function useServerDetail(
               openSamples: [],
               observedHighFreq: false,
               hasMatureTail: false,
-              fetchedAt,
+              httpFetchedAt: fetchedAt,
+              updatedAt: fetchedAt,
             }
           }
 
@@ -383,7 +434,7 @@ export function useServerDetail(
             key: targetKey,
             tick: targetTick,
             data: nextEntry.displayData,
-            fetchedAt,
+            fetchedAt: nextEntry.updatedAt,
             error: null,
           })
         })
@@ -433,7 +484,7 @@ export function useServerDetail(
       reportIntervalMsRef.current = 0
       wssIntervalMsRef.current = 0
       pendingSamplesRef.current = []
-      pendingHistoryPointsRef.current = []
+      pendingHistoryRef.current = { key: '', points: [] }
       historyCacheRef.current.clear()
       historyMetaRef.current = { key: '', fetchedAt: null, error: null }
       return
@@ -492,76 +543,92 @@ export function useServerDetail(
         })
       }
 
-      // 短/中时间窗口（<= 24h）将实时样本平滑追加到历史曲线；若目标窗口尚在加载，则先暂存待合并
-      const currentHours = hoursRef.current
-      if (currentHours <= 24) {
-        const addedPoints: HistoryPoint[] = []
-        for (const sample of relevantSamples) {
-          const patch = sanitizeSamplePatch(
-            sample.data || sample.payload || sample.metrics
-          )
-          const ts =
-            Number.isFinite(sample.ts) && sample.ts > 0
-              ? sample.ts
-              : typeof patch.timestamp === 'number' && patch.timestamp > 0
-                ? patch.timestamp
-                : 0
-          const pt = sampleToHistoryPoint(ts, patch)
-          if (pt) addedPoints.push(pt)
+      // 将实时 WS 样本同步滚入所有已缓存的 <=24h 窗口（防止切窗复用缓存时丢失离开期间的实时点），
+      // 并仅在当前激活窗口展示点发生实质变化时提交 React 状态。
+      const addedPoints: HistoryPoint[] = []
+      for (const sample of relevantSamples) {
+        const patch = sanitizeSamplePatch(
+          sample.data || sample.payload || sample.metrics
+        )
+        const ts =
+          Number.isFinite(sample.ts) && sample.ts > 0
+            ? sample.ts
+            : typeof patch.timestamp === 'number' && patch.timestamp > 0
+              ? patch.timestamp
+              : 0
+        const pt = sampleToHistoryPoint(ts, patch)
+        if (pt) addedPoints.push(pt)
+      }
+
+      if (addedPoints.length > 0) {
+        const now = Date.now()
+        const maxTimestamp = now + MAX_FUTURE_TIMESTAMP_SKEW_MS
+        const currentHours = hoursRef.current
+        const activeKey = `${id}:${currentHours}`
+        const activeReady =
+          currentHours <= 24 &&
+          historyStateKeyRef.current === activeKey &&
+          !historyMetaRef.current.error &&
+          historyCacheRef.current.has(activeKey)
+
+        if (currentHours <= 24 && !activeReady) {
+          const prevPending =
+            pendingHistoryRef.current.key === activeKey
+              ? pendingHistoryRef.current.points
+              : []
+          pendingHistoryRef.current = {
+            key: activeKey,
+            points: [...prevPending, ...addedPoints].slice(-240),
+          }
         }
 
-        if (addedPoints.length > 0) {
-          const targetKey = `${id}:${currentHours}`
-          const windowMs = currentHours * 3_600_000
-          const entry = historyCacheRef.current.get(targetKey)
-          if (
-            historyStateKeyRef.current !== targetKey ||
-            !entry ||
-            historyMetaRef.current.error
-          ) {
-            pendingHistoryPointsRef.current = [
-              ...pendingHistoryPointsRef.current,
-              ...addedPoints,
-            ].slice(-240)
-          } else {
-            const incoming =
-              pendingHistoryPointsRef.current.length > 0
-                ? [...pendingHistoryPointsRef.current.splice(0), ...addedPoints]
-                : addedPoints
-            const rolled = rollupLiveHistory(
-              entry.baseData,
-              entry.openSamples,
-              incoming,
-              {
-                windowMs,
-                baseBucketMs: entry.bucketMs,
-                expectedIntervalMs: reportIntervalMsRef.current,
-                wssIntervalMs: wssIntervalMsRef.current,
-                observedHighFreq: entry.observedHighFreq,
-              }
-            )
-            const shouldCommit =
-              rolled.baseChanged || rolled.hasMatureTail || entry.hasMatureTail
-            const nextFetchedAt = shouldCommit ? Date.now() : entry.fetchedAt
-            historyCacheRef.current.set(targetKey, {
-              ...entry,
-              baseData: rolled.baseData,
-              displayData: rolled.displayData,
-              openSamples: rolled.openSamples,
-              observedHighFreq: rolled.observedHighFreq,
-              hasMatureTail: rolled.hasMatureTail,
-              fetchedAt: nextFetchedAt,
-            })
-            if (shouldCommit) {
-              setHistoryState((prev) => {
-                if (prev.key !== targetKey || prev.error) return prev
-                return {
-                  ...prev,
-                  data: rolled.displayData,
-                  fetchedAt: nextFetchedAt,
-                }
-              })
+        for (const [cacheKey, entry] of historyCacheRef.current.entries()) {
+          if (entry.hours > 24) continue
+          // 当前激活窗口尚在加载/报错态时已写入 pendingHistoryRef，跳过旧缓存双写
+          if (!activeReady && cacheKey === activeKey) continue
+          const isActiveEntry = activeReady && cacheKey === activeKey
+          const incoming =
+            isActiveEntry &&
+            pendingHistoryRef.current.key === activeKey &&
+            pendingHistoryRef.current.points.length > 0
+              ? [...pendingHistoryRef.current.points.splice(0), ...addedPoints]
+              : addedPoints
+
+          const rolled = rollupLiveHistory(
+            entry.baseData,
+            entry.openSamples,
+            incoming,
+            {
+              windowMs: entry.hours * 3_600_000,
+              baseBucketMs: entry.bucketMs,
+              expectedIntervalMs: reportIntervalMsRef.current,
+              wssIntervalMs: wssIntervalMsRef.current,
+              observedHighFreq: entry.observedHighFreq,
+              maxTimestamp,
             }
+          )
+          const shouldCommit =
+            rolled.baseChanged || rolled.hasMatureTail || entry.hasMatureTail
+          const nextUpdatedAt = shouldCommit ? now : entry.updatedAt
+          historyCacheRef.current.set(cacheKey, {
+            ...entry,
+            baseData: rolled.baseData,
+            displayData: rolled.displayData,
+            openSamples: rolled.openSamples,
+            observedHighFreq: rolled.observedHighFreq,
+            hasMatureTail: rolled.hasMatureTail,
+            updatedAt: nextUpdatedAt,
+          })
+
+          if (isActiveEntry && shouldCommit) {
+            setHistoryState((prev) => {
+              if (prev.key !== activeKey || prev.error) return prev
+              return {
+                ...prev,
+                data: rolled.displayData,
+                fetchedAt: nextUpdatedAt,
+              }
+            })
           }
         }
       }
