@@ -3,6 +3,8 @@ import {
   ArrowLeft,
   BadgeDollarSign,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   Cpu,
   Gauge,
   RefreshCw,
@@ -26,6 +28,11 @@ import { useApp } from '@/hooks/use-app'
 import { useNow } from '@/hooks/use-now'
 import { useServerDetail } from '@/hooks/use-server-detail'
 import { assetUrl } from '@/lib/api'
+import {
+  loadDetailNavList,
+  resolveDetailNeighbors,
+  shouldIgnoreDetailShortcut,
+} from '@/lib/detail-nav'
 import { formatCNY, remainingValueCNY } from '@/lib/finance'
 import {
   formatBytes,
@@ -196,6 +203,46 @@ function ServerDetailContent({ id }: { id: string }) {
       navigate('/')
     }
   }, [location.state, navigate])
+
+  const neighbors = React.useMemo(
+    () => resolveDetailNeighbors(id, loadDetailNavList()),
+    [id]
+  )
+
+  const navigateToNeighbor = React.useCallback(
+    (targetId: string) => {
+      navigate(`/server/${encodeURIComponent(targetId)}`, {
+        replace: true,
+        state: location.state,
+      })
+    },
+    [location.state, navigate]
+  )
+
+  React.useEffect(() => {
+    if (accessState !== 'ready' || !neighbors) return
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (
+        e.defaultPrevented ||
+        e.metaKey ||
+        e.ctrlKey ||
+        e.altKey ||
+        e.shiftKey ||
+        shouldIgnoreDetailShortcut(e.target)
+      ) {
+        return
+      }
+      if (e.key === 'ArrowLeft' && neighbors.prev) {
+        e.preventDefault()
+        navigateToNeighbor(neighbors.prev.id)
+      } else if (e.key === 'ArrowRight' && neighbors.next) {
+        e.preventDefault()
+        navigateToNeighbor(neighbors.next.id)
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [accessState, neighbors, navigateToNeighbor])
 
   // 主动暂停或本地断连时冻结观察时钟（保留节点真实 last_updated），确保离线/在线状态不被本地网络波动误改
   const statusClock = frozenAt ?? now
@@ -395,15 +442,70 @@ function ServerDetailContent({ id }: { id: string }) {
     <div className="mx-auto w-full max-w-5xl px-3.5 py-3.5 sm:px-6 sm:py-6 lg:px-8">
       {/* ① 无框导航 + 独立全宽节点身份 */}
       <header className="mb-3 flex items-center justify-between gap-2 py-0.5 sm:mb-4">
-        <Button
-          variant="ghost"
-          size="sm"
-          className="-ml-2 h-8 gap-1.5 px-2 text-muted-foreground hover:text-foreground"
-          onClick={handleBack}
-        >
-          <ArrowLeft className="size-4" />
-          <span>返回</span>
-        </Button>
+        <div className="flex items-center gap-1">
+          <Button
+            variant="ghost"
+            size="sm"
+            className="-ml-2 h-8 gap-1.5 px-2 text-muted-foreground hover:text-foreground"
+            onClick={handleBack}
+          >
+            <ArrowLeft className="size-4" />
+            <span>返回</span>
+          </Button>
+          {neighbors && (
+            <div
+              className="flex items-center gap-0.5 border-l border-border/60 pl-1.5"
+              role="group"
+              aria-label="切换节点"
+            >
+              <Button
+                variant="ghost"
+                size="icon"
+                className="size-7 text-muted-foreground hover:text-foreground"
+                disabled={!neighbors.prev}
+                onClick={() =>
+                  neighbors.prev && navigateToNeighbor(neighbors.prev.id)
+                }
+                title={
+                  neighbors.prev
+                    ? `上一台：${neighbors.prev.name} (←)`
+                    : '已是第一台'
+                }
+                aria-label={
+                  neighbors.prev
+                    ? `上一台：${neighbors.prev.name}`
+                    : '已是第一台'
+                }
+              >
+                <ChevronLeft className="size-4" />
+              </Button>
+              <span className="px-0.5 text-[11px] text-muted-foreground/80 tabular-nums select-none">
+                {neighbors.index + 1}/{neighbors.total}
+              </span>
+              <Button
+                variant="ghost"
+                size="icon"
+                className="size-7 text-muted-foreground hover:text-foreground"
+                disabled={!neighbors.next}
+                onClick={() =>
+                  neighbors.next && navigateToNeighbor(neighbors.next.id)
+                }
+                title={
+                  neighbors.next
+                    ? `下一台：${neighbors.next.name} (→)`
+                    : '已是最后一台'
+                }
+                aria-label={
+                  neighbors.next
+                    ? `下一台：${neighbors.next.name}`
+                    : '已是最后一台'
+                }
+              >
+                <ChevronRight className="size-4" />
+              </Button>
+            </div>
+          )}
+        </div>
         <HeaderActions />
       </header>
 

@@ -8,6 +8,7 @@ import {
   isForbiddenError,
   setGatedSessionHint,
 } from '@/lib/api'
+import { clearDetailNavList } from '@/lib/detail-nav'
 import {
   DEFAULT_EXCHANGE_RATES,
   getDailyExchangeRates,
@@ -90,6 +91,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const resetSession = React.useCallback(() => {
     sessionEpochRef.current += 1
     setSessionEpoch(sessionEpochRef.current)
+    clearDetailNavList()
     sysConfigAbortRef.current?.abort()
     sysConfigAbortRef.current = null
     sysConfigPromiseRef.current = null
@@ -105,6 +107,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       accessState === 'verification-required'
     ) {
       lastGateRef.current = accessState
+      clearDetailNavList()
       discardAllPreloads()
     }
   }, [accessState])

@@ -1,14 +1,30 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 
+import {
+  CHUNK_RELOAD_COOLDOWN_MS,
+  claimChunkReloadSlot,
+  isChunkLoadError,
+  MAX_CHUNK_RELOAD_ATTEMPTS,
+} from '../src/lib/chunk-recovery.ts'
+import {
+  clearDetailNavList,
+  loadDetailNavList,
+  resolveDetailNeighbors,
+  saveDetailNavList,
+  shouldIgnoreDetailShortcut,
+} from '../src/lib/detail-nav.ts'
 import { ONLINE_THRESHOLD_MS } from '../src/lib/format.ts'
 import {
   initialRetryDelayMs,
+  MAX_WS_RECONNECT_ATTEMPTS,
   resolveHistoryAnalysisEnd,
   SERVER_VISIBILITY_TTL_MS,
+  shouldReconnectSocketClose,
   shouldRecoverSilentSocket,
   shouldRefreshServerSnapshot,
   syncHistorySnapshotTick,
+  WS_POLICY_VIOLATION_CODE,
   WS_SILENCE_CHECK_MS,
   WS_SILENCE_THRESHOLD_MS,
 } from '../src/lib/monitor-recovery.ts'
@@ -244,5 +260,175 @@ describe('monitor recovery and snapshot boundaries', () => {
     assert.equal(retained.outages[0]?.ongoing, false)
     assert.equal(retained.outages[0]?.start, fetchedAt - 40 * 60_000)
     assert.equal(retained.outages[0]?.end, fetchedAt - 10 * 60_000)
+  })
+
+  it('stops WS reconnection on close code 1008 or once max consecutive attempts are reached', () => {
+    const base = { closedByUs: false, hidden: false, enabled: true }
+    assert.equal(
+      shouldReconnectSocketClose({ ...base, code: 1006, attempt: 0 }),
+      true
+    )
+    assert.equal(
+      shouldReconnectSocketClose({
+        ...base,
+        code: 1006,
+        attempt: MAX_WS_RECONNECT_ATTEMPTS - 1,
+      }),
+      true
+    )
+    assert.equal(
+      shouldReconnectSocketClose({
+        ...base,
+        code: 1006,
+        attempt: MAX_WS_RECONNECT_ATTEMPTS,
+      }),
+      false
+    )
+    assert.equal(
+      shouldReconnectSocketClose({
+        ...base,
+        code: WS_POLICY_VIOLATION_CODE,
+        attempt: 0,
+      }),
+      false
+    )
+    assert.equal(
+      shouldReconnectSocketClose({
+        ...base,
+        code: 1006,
+        attempt: 0,
+        hidden: true,
+      }),
+      false
+    )
+    assert.equal(
+      shouldReconnectSocketClose({
+        ...base,
+        code: 1006,
+        attempt: 0,
+        closedByUs: true,
+      }),
+      false
+    )
+  })
+
+  it('detects dynamic chunk load failures and enforces 10s single-reload cooldown', () => {
+    assert.equal(
+      isChunkLoadError(
+        new TypeError(
+          'Failed to fetch dynamically imported module: https://tz.wxco.de/assets/server-detail-abc.js'
+        )
+      ),
+      true
+    )
+    assert.equal(
+      isChunkLoadError(new Error('Importing a module script failed.')),
+      true
+    )
+    assert.equal(
+      isChunkLoadError(new Error('Unable to preload CSS for /assets/a.css')),
+      true
+    )
+    assert.equal(isChunkLoadError(new Error('Network offline')), false)
+    assert.equal(isChunkLoadError(null), false)
+
+    const map = new Map<string, string>()
+    const memStorage = {
+      getItem: (k: string) => map.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        map.set(k, v)
+      },
+    }
+    const t0 = 1_700_000_000_000
+    assert.equal(claimChunkReloadSlot(memStorage, t0), true)
+    assert.equal(claimChunkReloadSlot(memStorage, t0 + 1_000), false)
+    assert.equal(
+      claimChunkReloadSlot(memStorage, t0 + CHUNK_RELOAD_COOLDOWN_MS - 1),
+      false
+    )
+    assert.equal(
+      claimChunkReloadSlot(memStorage, t0 + CHUNK_RELOAD_COOLDOWN_MS),
+      true
+    )
+    // Exceeding per-session MAX_CHUNK_RELOAD_ATTEMPTS must stop even after cooldown expires
+    assert.equal(MAX_CHUNK_RELOAD_ATTEMPTS, 2)
+    assert.equal(
+      claimChunkReloadSlot(memStorage, t0 + CHUNK_RELOAD_COOLDOWN_MS * 10),
+      false
+    )
+    // Disabled or throwing storage must NEVER loop reloads
+    assert.equal(claimChunkReloadSlot(null, t0), false)
+    assert.equal(
+      claimChunkReloadSlot(
+        {
+          getItem: () => {
+            throw new Error('blocked')
+          },
+          setItem: () => {
+            throw new Error('blocked')
+          },
+        },
+        t0
+      ),
+      false
+    )
+  })
+
+  it('tracks ordered detail neighbors cleanly, clears on reset, and avoids hijacking interactive shortcuts', () => {
+    clearDetailNavList()
+    saveDetailNavList([
+      { id: 'a', name: 'Tokyo' },
+      { id: 'b', name: 'Hong Kong' },
+      { id: 'a', name: 'Duplicate' },
+      { id: 'c', name: 'Singapore' },
+    ])
+    const loaded = loadDetailNavList()
+    assert.deepEqual(
+      loaded.map((x) => x.id),
+      ['a', 'b', 'c']
+    )
+
+    assert.deepEqual(resolveDetailNeighbors('a', loaded), {
+      prev: null,
+      next: { id: 'b', name: 'Hong Kong' },
+      index: 0,
+      total: 3,
+    })
+    assert.deepEqual(resolveDetailNeighbors('b', loaded), {
+      prev: { id: 'a', name: 'Tokyo' },
+      next: { id: 'c', name: 'Singapore' },
+      index: 1,
+      total: 3,
+    })
+    assert.deepEqual(resolveDetailNeighbors('c', loaded), {
+      prev: { id: 'b', name: 'Hong Kong' },
+      next: null,
+      index: 2,
+      total: 3,
+    })
+    assert.equal(resolveDetailNeighbors('missing', loaded), null)
+    assert.equal(resolveDetailNeighbors('a', [{ id: 'a', name: 'Only' }]), null)
+
+    clearDetailNavList()
+    assert.deepEqual(loadDetailNavList(), [])
+
+    assert.equal(
+      shouldIgnoreDetailShortcut({ tagName: 'INPUT' } as unknown as EventTarget),
+      true
+    )
+    assert.equal(
+      shouldIgnoreDetailShortcut({
+        tagName: 'BUTTON',
+        closest: (sel: string) => sel.includes('[role="tablist"]'),
+      } as unknown as EventTarget),
+      true
+    )
+    assert.equal(
+      shouldIgnoreDetailShortcut({
+        tagName: 'BODY',
+        closest: () => null,
+      } as unknown as EventTarget),
+      false
+    )
   })
 })

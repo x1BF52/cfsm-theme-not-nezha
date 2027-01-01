@@ -75,14 +75,15 @@ export function SummaryBar({
           aria-pressed={status === 'all'}
           onClick={() => onStatusChange?.('all')}
           onKeyDown={(e) => {
+            if (e.repeat) return
             if (e.key === 'Enter' || e.key === ' ') {
               e.preventDefault()
               onStatusChange?.('all')
             }
           }}
           className={cn(
-            'cursor-pointer gap-0 py-3 shadow-none transition-[border-color,box-shadow] duration-150 hover:border-foreground/30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
-            status === 'all' && 'border-foreground/30 ring-1 ring-foreground/15'
+            'cursor-pointer gap-0 py-3 shadow-none transition-[border-color,box-shadow] duration-150 hover:border-foreground/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+            status === 'all' && 'border-foreground/22'
           )}
         >
           <CardContent className="flex flex-col gap-1.5 px-3.5 sm:px-4">
@@ -113,15 +114,15 @@ export function SummaryBar({
             onStatusChange?.(status === 'online' ? 'all' : 'online')
           }
           onKeyDown={(e) => {
+            if (e.repeat) return
             if (e.key === 'Enter' || e.key === ' ') {
               e.preventDefault()
               onStatusChange?.(status === 'online' ? 'all' : 'online')
             }
           }}
           className={cn(
-            'cursor-pointer gap-0 py-3 shadow-none transition-[border-color,box-shadow] duration-150 hover:border-[var(--status-online-dot)]/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
-            status === 'online' &&
-              'border-[var(--status-online-dot)] ring-1 ring-[var(--status-online-dot)]/40'
+            'cursor-pointer gap-0 py-3 shadow-none transition-[border-color,box-shadow] duration-150 hover:border-[var(--status-online-dot)]/35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+            status === 'online' && 'border-[var(--status-online-dot)]/45'
           )}
         >
           <CardContent className="flex flex-col gap-1.5 px-3.5 sm:px-4">
@@ -147,15 +148,15 @@ export function SummaryBar({
             onStatusChange?.(status === 'offline' ? 'all' : 'offline')
           }
           onKeyDown={(e) => {
+            if (e.repeat) return
             if (e.key === 'Enter' || e.key === ' ') {
               e.preventDefault()
               onStatusChange?.(status === 'offline' ? 'all' : 'offline')
             }
           }}
           className={cn(
-            'cursor-pointer gap-0 py-3 shadow-none transition-[border-color,box-shadow] duration-150 hover:border-destructive/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
-            status === 'offline' &&
-              'border-destructive ring-1 ring-destructive/40'
+            'cursor-pointer gap-0 py-3 shadow-none transition-[border-color,box-shadow] duration-150 hover:border-destructive/35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+            status === 'offline' && 'border-destructive/45'
           )}
         >
           <CardContent className="flex flex-col gap-1.5 px-3.5 sm:px-4">

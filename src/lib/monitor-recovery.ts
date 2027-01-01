@@ -4,6 +4,8 @@
 export const WS_SILENCE_CHECK_MS = 30_000
 export const WS_SILENCE_THRESHOLD_MS = 240_000
 export const SERVER_VISIBILITY_TTL_MS = 20_000
+export const MAX_WS_RECONNECT_ATTEMPTS = 10
+export const WS_POLICY_VIOLATION_CODE = 1008
 
 const INITIAL_RETRY_DELAYS_MS = [
   3_000,
@@ -64,6 +66,28 @@ export function shouldRecoverSilentSocket({
   if (latestReportAt > now + 60_000) return false
 
   return now - lastFrameAt >= WS_SILENCE_THRESHOLD_MS
+}
+
+// 判定 WebSocket 关闭后是否应继续指数退避重连：
+// - 收到 1008（订阅参数/策略违规）立刻停止，避免无效死循环
+// - 连续失败达到 MAX_WS_RECONNECT_ATTEMPTS 上限后停止，交由用户点击「重新连接」手动恢复
+export function shouldReconnectSocketClose({
+  code,
+  attempt,
+  closedByUs,
+  hidden,
+  enabled,
+}: {
+  code?: number
+  attempt: number
+  closedByUs: boolean
+  hidden: boolean
+  enabled: boolean
+}): boolean {
+  if (closedByUs || hidden || !enabled) return false
+  if (code === WS_POLICY_VIOLATION_CODE) return false
+  if (!Number.isInteger(attempt) || attempt < 0) return false
+  return attempt < MAX_WS_RECONNECT_ATTEMPTS
 }
 
 export function shouldRefreshServerSnapshot(

@@ -40,6 +40,7 @@ import {
   type SortField,
 } from '@/hooks/use-server-filters'
 import { useServers } from '@/hooks/use-servers'
+import { clearDetailNavList, saveDetailNavList } from '@/lib/detail-nav'
 import { remainingValueCNY, sumTotalValueCNY } from '@/lib/finance'
 import {
   isOnline,
@@ -201,6 +202,18 @@ export function Dashboard() {
     }
     return list
   }, [sorted, group, region, status, deferredQuery, onlineMap])
+
+  // 将当前筛选排序后的节点顺序同步给详情页，支持 ← / → 快速巡检上一台/下一台
+  React.useEffect(() => {
+    if (accessState !== 'ready' || loading) return
+    if (servers.length === 0) {
+      clearDetailNavList()
+      return
+    }
+    saveDetailNavList(
+      filtered.map((s) => ({ id: s.id, name: s.name }))
+    )
+  }, [accessState, loading, servers.length, filtered])
 
   // 单次遍历计算汇总指标（仅用存在有效 CPU 样本的在线节点计算平均 CPU，避免缺测拉低均值）
   const summary = React.useMemo(() => {

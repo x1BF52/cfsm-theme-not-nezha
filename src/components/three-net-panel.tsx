@@ -77,15 +77,57 @@ function ThreeNetPanelBase({
   latencyWindow?: { points: number; hours: number }
 }) {
   const [tooltip, setTooltip] = React.useState<TooltipState | null>(null)
+  const tooltipOpen = tooltip !== null
+  const panelRef = React.useRef<HTMLDivElement>(null)
+  const lastTouchAtRef = React.useRef(0)
+  const suppressClickUntilRef = React.useRef(0)
+  const dismissTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(
+    null
+  )
+
+  const clearDismissTimer = React.useCallback(() => {
+    if (dismissTimerRef.current !== null) {
+      clearTimeout(dismissTimerRef.current)
+      dismissTimerRef.current = null
+    }
+  }, [])
+
+  const hideTooltip = React.useCallback(() => {
+    clearDismissTimer()
+    setTooltip(null)
+  }, [clearDismissTimer])
+
+  React.useEffect(() => clearDismissTimer, [clearDismissTimer])
 
   React.useEffect(() => {
-    if (!tooltip) return
-    const hide = () => setTooltip(null)
-    window.addEventListener('scroll', hide, { passive: true, capture: true })
-    return () => {
-      window.removeEventListener('scroll', hide, { capture: true })
+    if (!tooltipOpen) return
+    const onOutsidePointerDown = (e: PointerEvent) => {
+      if (
+        panelRef.current &&
+        e.target instanceof Node &&
+        panelRef.current.contains(e.target)
+      ) {
+        return
+      }
+      hideTooltip()
     }
-  }, [tooltip])
+    window.addEventListener('scroll', hideTooltip, {
+      passive: true,
+      capture: true,
+    })
+    window.addEventListener('resize', hideTooltip, { passive: true })
+    window.addEventListener('pointerdown', onOutsidePointerDown, {
+      passive: true,
+      capture: true,
+    })
+    return () => {
+      window.removeEventListener('scroll', hideTooltip, { capture: true })
+      window.removeEventListener('resize', hideTooltip)
+      window.removeEventListener('pointerdown', onOutsidePointerDown, {
+        capture: true,
+      })
+    }
+  }, [tooltipOpen, hideTooltip])
 
   const carriers = React.useMemo(
     () =>
@@ -109,17 +151,29 @@ function ThreeNetPanelBase({
   const showBucketTip = (
     el: HTMLElement,
     label: string,
-    bucket: CarrierBucket
-  ) => {
-    if (bucket.ts <= 0 && bucket.level === 'empty') return
+    bucket: CarrierBucket,
+    autoDismissMs = 0
+  ): boolean => {
+    if (bucket.ts <= 0 && bucket.level === 'empty') {
+      hideTooltip()
+      return false
+    }
+    clearDismissTimer()
     const rect = el.getBoundingClientRect()
     const x = Math.max(
-      96,
-      Math.min(window.innerWidth - 96, rect.left + rect.width / 2)
+      108,
+      Math.min(window.innerWidth - 108, rect.left + rect.width / 2)
     )
     const below = rect.top < 44
     const y = below ? rect.bottom + 8 : rect.top - 8
     setTooltip({ text: buildBucketTooltip(label, bucket), x, y, below })
+    if (autoDismissMs > 0) {
+      dismissTimerRef.current = setTimeout(() => {
+        dismissTimerRef.current = null
+        setTooltip(null)
+      }, autoDismissMs)
+    }
+    return true
   }
 
   if (style === 'sparkline') {
@@ -191,6 +245,7 @@ function ThreeNetPanelBase({
     <>
       {/* 无子框 2×2 留白排版 + 6px 极细刻度条，与上方资源进度条视觉重量完全统一 */}
       <div
+        ref={panelRef}
         className={cn(
           'grid gap-x-5 gap-y-2.5 pt-0.5',
           carriers.length === 1 ? 'grid-cols-1' : 'grid-cols-2'
@@ -210,7 +265,7 @@ function ThreeNetPanelBase({
             <div
               key={c.key}
               className="space-y-1.5"
-              onMouseLeave={() => setTooltip(null)}
+              onMouseLeave={hideTooltip}
             >
               <div className="flex items-baseline justify-between gap-1 text-xs">
                 <span className="truncate text-[11px] text-muted-foreground">
@@ -236,6 +291,14 @@ function ThreeNetPanelBase({
                 className="flex h-1.5 items-center gap-[2px]"
                 role="img"
                 aria-label={`${c.label} 近期延迟与丢包状态`}
+                onClick={(e) => {
+                  // 触屏点按有效延迟格时阻止事件冒泡到外层卡片 <Link>，防止误跳详情页看不到气泡
+                  if (Date.now() <= suppressClickUntilRef.current) {
+                    suppressClickUntilRef.current = 0
+                    e.preventDefault()
+                    e.stopPropagation()
+                  }
+                }}
               >
                 {c.buckets.map((bucket, idx) => {
                   const isEmpty = bucket.level === 'empty'
@@ -249,10 +312,25 @@ function ThreeNetPanelBase({
                           : 'opacity-85 hover:scale-y-125 hover:opacity-100'
                       )}
                       style={{ backgroundColor: LEVEL_BG[bucket.level] }}
-                      onMouseEnter={(e) =>
+                      onMouseEnter={(e) => {
+                        if (Date.now() - lastTouchAtRef.current < 800) return
                         showBucketTip(e.currentTarget, c.label, bucket)
-                      }
-                      onMouseLeave={() => setTooltip(null)}
+                      }}
+                      onMouseLeave={hideTooltip}
+                      onPointerDown={(e) => {
+                        if (e.pointerType !== 'mouse') {
+                          lastTouchAtRef.current = Date.now()
+                          const shown = showBucketTip(
+                            e.currentTarget,
+                            c.label,
+                            bucket,
+                            2_500
+                          )
+                          suppressClickUntilRef.current = shown
+                            ? Date.now() + 800
+                            : 0
+                        }
+                      }}
                     />
                   )
                 })}
@@ -267,7 +345,7 @@ function ThreeNetPanelBase({
         createPortal(
           <div
             role="tooltip"
-            className="pointer-events-none fixed z-50 whitespace-nowrap rounded-md border bg-popover px-2 py-1 text-[11px] font-medium text-popover-foreground shadow-md tabular-nums"
+            className="pointer-events-none fixed z-50 max-w-[calc(100vw-16px)] truncate whitespace-nowrap rounded-md border bg-popover px-2 py-1 text-[11px] font-medium text-popover-foreground shadow-md tabular-nums"
             style={{
               left: `${tooltip.x}px`,
               top: `${tooltip.y}px`,

@@ -1,6 +1,7 @@
 import * as React from 'react'
 
 import { Button } from '@/components/ui/button'
+import { isChunkLoadError, tryRecoverChunkLoad } from '@/lib/chunk-recovery'
 
 interface State {
   error: Error | null
@@ -18,6 +19,9 @@ export class ErrorBoundary extends React.Component<
 
   componentDidCatch(error: Error, info: React.ErrorInfo) {
     console.error('Uncaught UI error:', error, info.componentStack)
+    if (isChunkLoadError(error)) {
+      tryRecoverChunkLoad()
+    }
   }
 
   private handleReload = () => {

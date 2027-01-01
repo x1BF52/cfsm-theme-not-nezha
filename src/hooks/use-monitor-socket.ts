@@ -2,6 +2,7 @@ import * as React from 'react'
 
 import { wsUrl } from '@/lib/api'
 import {
+  shouldReconnectSocketClose,
   shouldRecoverSilentSocket,
   WS_SILENCE_CHECK_MS,
 } from '@/lib/monitor-recovery'
@@ -14,6 +15,8 @@ export type ResumeReason = 'visibility' | 'manual' | 'reconnect'
 const BASE_RETRY_MS = 3_000
 const MAX_RETRY_MS = 30_000
 const FLUSH_INTERVAL_MS = 1_000
+// 连接稳定阈值：防止服务端「建连成功即刻断开」把 retryAttempt 无限清零绕过最大重连上限
+const WS_STABLE_RESET_MS = 15_000
 
 interface UseMonitorSocketOptions {
   /** WebSocket 路径，如 `/api/ws?subscribe=all` */
@@ -53,7 +56,7 @@ export function useMonitorSocket({
   const buildSubscribeRef = React.useRef(buildSubscribePayload)
   const onFlushRef = React.useRef(onFlush)
   const onResumeRef = React.useRef(onResume)
-  const connectRef = React.useRef<() => void>(() => {})
+  const connectRef = React.useRef<(opts?: { manual?: boolean }) => void>(() => {})
   const disconnectRef = React.useRef<() => void>(() => {})
   const rescheduleTimeoutRef = React.useRef<() => void>(() => {})
 
@@ -90,6 +93,7 @@ export function useMonitorSocket({
   React.useEffect(() => {
     let ws: WebSocket | null = null
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null
+    let stableTimer: ReturnType<typeof setTimeout> | null = null
     let timeoutTimer: ReturnType<typeof setTimeout> | null = null
     let flushTimer: ReturnType<typeof setTimeout> | null = null
     let pendingBatches: WsBatchUpdate[] = []
@@ -108,6 +112,13 @@ export function useMonitorSocket({
       if (silenceTimer !== null) {
         clearInterval(silenceTimer)
         silenceTimer = null
+      }
+    }
+
+    const clearStableTimer = () => {
+      if (stableTimer !== null) {
+        clearTimeout(stableTimer)
+        stableTimer = null
       }
     }
 
@@ -173,6 +184,7 @@ export function useMonitorSocket({
       freezeClock = false
     ) => {
       clearReconnect()
+      clearStableTimer()
       clearTimeoutTimer()
       clearFlushTimer()
       clearSilenceTimer()
@@ -257,7 +269,31 @@ export function useMonitorSocket({
       }
       closedByUs = false
       setConnection('connecting')
-      const socket = new WebSocket(wsUrl(path))
+      let socket: WebSocket
+      try {
+        socket = new WebSocket(wsUrl(path))
+      } catch {
+        setConnection('disconnected')
+        needsRecoverySync = true
+        setFrozenAt((prev) => prev ?? Date.now())
+        if (
+          shouldReconnectSocketClose({
+            attempt: retryAttempt,
+            closedByUs: false,
+            hidden: document.hidden,
+            enabled: enabledRef.current,
+          })
+        ) {
+          const backoff = Math.min(
+            MAX_RETRY_MS,
+            BASE_RETRY_MS * Math.pow(2, retryAttempt)
+          )
+          const jitter = Math.floor(Math.random() * 1000)
+          retryAttempt += 1
+          reconnectTimer = setTimeout(connect, backoff + jitter)
+        }
+        return
+      }
       ws = socket
       socket.onopen = () => {
         if (ws !== socket) {
@@ -270,10 +306,19 @@ export function useMonitorSocket({
         }
         const wasRecovering = needsRecoverySync
         needsRecoverySync = false
-        retryAttempt = 0
 
         openedAt = Date.now()
         lastFrameAt = openedAt
+
+        // 仅在连接稳定存活满 WS_STABLE_RESET_MS 或收到有效数据帧后才清零重连计数，
+        // 避免服务端“建连即断”无限绕过最大重连上限
+        clearStableTimer()
+        stableTimer = setTimeout(() => {
+          stableTimer = null
+          if (ws === socket) {
+            retryAttempt = 0
+          }
+        }, WS_STABLE_RESET_MS)
 
         clearSilenceTimer()
         silenceTimer = setInterval(checkSocketSilence, WS_SILENCE_CHECK_MS)
@@ -319,13 +364,16 @@ export function useMonitorSocket({
         )
         if (hasValidFrame) {
           lastFrameAt = Date.now()
+          retryAttempt = 0
+          clearStableTimer()
         }
 
         enqueueBatch(msg)
       }
-      socket.onclose = () => {
+      socket.onclose = (ev) => {
         if (ws !== socket) return
         flushPending()
+        clearStableTimer()
         clearSilenceTimer()
         openedAt = 0
         lastFrameAt = 0
@@ -333,9 +381,20 @@ export function useMonitorSocket({
         clearTimeoutTimer()
         setConnection('disconnected')
         if (closedByUs || document.hidden || !enabledRef.current) return
-        // 本地异常断连：冻结观察时钟，并在后续自动重连成功后补偿 HTTP 快照
+        // 本地异常断连：冻结观察时钟，并在后续自动/手动重连成功后补偿 HTTP 快照
         needsRecoverySync = true
         setFrozenAt((prev) => prev ?? Date.now())
+        if (
+          !shouldReconnectSocketClose({
+            code: ev.code,
+            attempt: retryAttempt,
+            closedByUs,
+            hidden: document.hidden,
+            enabled: enabledRef.current,
+          })
+        ) {
+          return
+        }
         const backoff = Math.min(
           MAX_RETRY_MS,
           BASE_RETRY_MS * Math.pow(2, retryAttempt)
@@ -354,9 +413,17 @@ export function useMonitorSocket({
       }
     }
 
-    connectRef.current = connect
+    connectRef.current = (opts?: { manual?: boolean }) => {
+      retryAttempt = 0
+      // 手动重连前已由 reconnect() 触发 onResume('manual')，清掉旧标记防止 onopen 重复拉取
+      if (opts?.manual) {
+        needsRecoverySync = false
+      }
+      connect()
+    }
     disconnectRef.current = () => {
       needsRecoverySync = false
+      retryAttempt = 0
       cleanupWs('disconnected', false)
     }
     rescheduleTimeoutRef.current = () => {
@@ -371,6 +438,7 @@ export function useMonitorSocket({
         cleanupWs('disconnected', true)
       } else if (enabledRef.current) {
         needsRecoverySync = false
+        retryAttempt = 0
         onResumeRef.current?.('visibility')
         connect()
       }
@@ -389,7 +457,7 @@ export function useMonitorSocket({
   const reconnect = React.useCallback(() => {
     if (!enabledRef.current) return
     onResumeRef.current?.('manual')
-    connectRef.current()
+    connectRef.current({ manual: true })
   }, [])
 
   return { connection, frozenAt, reconnect }
