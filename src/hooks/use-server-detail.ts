@@ -11,6 +11,10 @@ import {
   isForbiddenError,
 } from '@/lib/api'
 import {
+  resolveHistoryBucketMs,
+  rollupLiveHistory,
+} from '@/lib/history-rollup'
+import {
   shouldRefreshServerSnapshot,
   syncHistorySnapshotTick,
 } from '@/lib/monitor-recovery'
@@ -31,7 +35,13 @@ interface HistorySnapshot {
 }
 
 interface CachedHistoryEntry {
-  data: HistoryPoint[]
+  baseData: HistoryPoint[]
+  displayData: HistoryPoint[]
+  httpWatermarkTs: number
+  bucketMs: number
+  openSamples: HistoryPoint[]
+  observedHighFreq: boolean
+  hasMatureTail: boolean
   fetchedAt: number
 }
 
@@ -97,8 +107,10 @@ export function useServerDetail(
   const historyCacheRef = React.useRef<Map<string, CachedHistoryEntry>>(
     new Map()
   )
-  // HTTP 历史请求飞行期间暂存的 WS 实时点，返回后合并入曲线避免丢点
+  // HTTP 历史请求飞行期间暂存的 WS 实时点，返回后按同口径聚合入曲线（容纳 >=2 轮 90 样本批次）
   const pendingHistoryPointsRef = React.useRef<HistoryPoint[]>([])
+  const reportIntervalMsRef = React.useRef(0)
+  const wssIntervalMsRef = React.useRef(0)
   const hasServerRef = React.useRef(false)
   // 若 WS 首包比 HTTP 快照更早到达，暂存并在 HTTP 返回后立即合并，避免首包丢失
   const pendingSamplesRef = React.useRef<Sample[]>([])
@@ -148,6 +160,18 @@ export function useServerDetail(
           if (seq !== serverSeqRef.current || controller.signal.aborted) return
           const isFreshSession = !hasServerRef.current
           lastServerFetchedAtRef.current = Date.now()
+          reportIntervalMsRef.current =
+            typeof data.report_interval === 'number' &&
+            Number.isFinite(data.report_interval) &&
+            data.report_interval > 0
+              ? data.report_interval * 1000
+              : 0
+          wssIntervalMsRef.current =
+            typeof data.wss_report_interval === 'number' &&
+            Number.isFinite(data.wss_report_interval) &&
+            data.wss_report_interval > 0
+              ? data.wss_report_interval * 1000
+              : 0
           // 同步置位 hasServerRef，彻底消除 HTTP resolve 与 effect 提交之间的微秒级首包缓存窗口
           hasServerRef.current = true
           const pending =
@@ -233,21 +257,45 @@ export function useServerDetail(
       if (cached && now - cached.fetchedAt < ttl) {
         historyAbortRef.current?.abort()
         const seq = ++historySeqRef.current
-        const buffered =
-          targetHours <= 24 ? pendingHistoryPointsRef.current : []
-        const data =
-          buffered.length > 0
-            ? mergeHistoryPoints(cached.data, buffered, targetHours * 3_600_000)
-            : cached.data
-        const cachedFetchedAt = cached.fetchedAt
+        let nextEntry = cached
+        if (targetHours <= 24 && pendingHistoryPointsRef.current.length > 0) {
+          const buffered = pendingHistoryPointsRef.current.splice(0)
+          const windowMs = targetHours * 3_600_000
+          const rolled = rollupLiveHistory(
+            cached.baseData,
+            cached.openSamples,
+            buffered,
+            {
+              windowMs,
+              baseBucketMs: cached.bucketMs,
+              expectedIntervalMs: reportIntervalMsRef.current,
+              wssIntervalMs: wssIntervalMsRef.current,
+              observedHighFreq: cached.observedHighFreq,
+            }
+          )
+          const updatedAt =
+            rolled.baseChanged || rolled.hasMatureTail || cached.hasMatureTail
+              ? Date.now()
+              : cached.fetchedAt
+          nextEntry = {
+            ...cached,
+            baseData: rolled.baseData,
+            displayData: rolled.displayData,
+            openSamples: rolled.openSamples,
+            observedHighFreq: rolled.observedHighFreq,
+            hasMatureTail: rolled.hasMatureTail,
+            fetchedAt: updatedAt,
+          }
+          historyCacheRef.current.set(targetKey, nextEntry)
+        }
         queueMicrotask(() => {
           if (seq !== historySeqRef.current) return
           historyStateKeyRef.current = targetKey
           setHistoryState({
             key: targetKey,
             tick: targetTick,
-            data,
-            fetchedAt: cachedFetchedAt,
+            data: nextEntry.displayData,
+            fetchedAt: nextEntry.fetchedAt,
             error: null,
           })
         })
@@ -265,40 +313,78 @@ export function useServerDetail(
           const httpRows = Array.isArray(rows) ? rows : []
           const fetchedAt = Date.now()
           const windowMs = targetHours <= 24 ? targetHours * 3_600_000 : undefined
-          const buffered =
-            targetHours <= 24 && pendingHistoryPointsRef.current.length > 0
-              ? pendingHistoryPointsRef.current.splice(0)
+          const httpWatermarkTs = httpRows.reduce(
+            (max, row) => (row.timestamp > max ? row.timestamp : max),
+            Number.NEGATIVE_INFINITY
+          )
+          const bucketMs = resolveHistoryBucketMs(
+            httpRows,
+            reportIntervalMsRef.current,
+            windowMs
+          )
+          const prevEntry = historyCacheRef.current.get(targetKey)
+          let nextEntry: CachedHistoryEntry
+
+          if (targetHours <= 24) {
+            const buffered =
+              pendingHistoryPointsRef.current.length > 0
+                ? pendingHistoryPointsRef.current.splice(0)
+                : []
+            // 仅保留严格晚于本次 D1 快照且原本来自 WS 聚合归档的已完成桶，防止旧 D1 点回灌或覆盖均值
+            const prevClosedLive = prevEntry
+              ? prevEntry.baseData.filter(
+                  (pt) =>
+                    pt.timestamp > prevEntry.httpWatermarkTs &&
+                    pt.timestamp > httpWatermarkTs
+                )
               : []
-          setHistoryState((prev) => {
-            let merged = httpRows
-            // 合并请求飞行期间缓存的 WS 实时点 + 既有窗口内比 HTTP 响应更新的实时点
-            if (targetHours <= 24) {
-              const latestHttpTs = httpRows.reduce(
-                (max, row) => (row.timestamp > max ? row.timestamp : max),
-                Number.NEGATIVE_INFINITY
-              )
-              const extraPoints: HistoryPoint[] = []
-              if (prev.key === targetKey && !prev.error && prev.data.length > 0) {
-                for (const pt of prev.data) {
-                  if (pt.timestamp >= latestHttpTs) extraPoints.push(pt)
-                }
-              }
-              for (const pt of buffered) {
-                if (pt.timestamp >= latestHttpTs) extraPoints.push(pt)
-              }
-              if (extraPoints.length > 0) {
-                merged = mergeHistoryPoints(httpRows, extraPoints, windowMs)
-              }
-            }
-            historyCacheRef.current.set(targetKey, { data: merged, fetchedAt })
-            historyStateKeyRef.current = targetKey
-            return {
-              key: targetKey,
-              tick: targetTick,
-              data: merged,
+            const seedBase =
+              prevClosedLive.length > 0
+                ? mergeHistoryPoints(httpRows, prevClosedLive, windowMs)
+                : httpRows
+            const seedOpen = prevEntry
+              ? prevEntry.openSamples.filter(
+                  (pt) => pt.timestamp > httpWatermarkTs
+                )
+              : []
+            const rolled = rollupLiveHistory(seedBase, seedOpen, buffered, {
+              windowMs,
+              baseBucketMs: bucketMs,
+              expectedIntervalMs: reportIntervalMsRef.current,
+              wssIntervalMs: wssIntervalMsRef.current,
+              observedHighFreq: prevEntry?.observedHighFreq ?? false,
+            })
+            nextEntry = {
+              baseData: rolled.baseData,
+              displayData: rolled.displayData,
+              httpWatermarkTs,
+              bucketMs,
+              openSamples: rolled.openSamples,
+              observedHighFreq: rolled.observedHighFreq,
+              hasMatureTail: rolled.hasMatureTail,
               fetchedAt,
-              error: null,
             }
+          } else {
+            nextEntry = {
+              baseData: httpRows,
+              displayData: httpRows,
+              httpWatermarkTs,
+              bucketMs,
+              openSamples: [],
+              observedHighFreq: false,
+              hasMatureTail: false,
+              fetchedAt,
+            }
+          }
+
+          historyCacheRef.current.set(targetKey, nextEntry)
+          historyStateKeyRef.current = targetKey
+          setHistoryState({
+            key: targetKey,
+            tick: targetTick,
+            data: nextEntry.displayData,
+            fetchedAt,
+            error: null,
           })
         })
         .catch((err: unknown) => {
@@ -344,6 +430,8 @@ export function useServerDetail(
       historyAbortRef.current?.abort()
       hasServerRef.current = false
       lastServerFetchedAtRef.current = 0
+      reportIntervalMsRef.current = 0
+      wssIntervalMsRef.current = 0
       pendingSamplesRef.current = []
       pendingHistoryPointsRef.current = []
       historyCacheRef.current.clear()
@@ -425,30 +513,55 @@ export function useServerDetail(
         if (addedPoints.length > 0) {
           const targetKey = `${id}:${currentHours}`
           const windowMs = currentHours * 3_600_000
-          if (historyStateKeyRef.current !== targetKey) {
+          const entry = historyCacheRef.current.get(targetKey)
+          if (
+            historyStateKeyRef.current !== targetKey ||
+            !entry ||
+            historyMetaRef.current.error
+          ) {
             pendingHistoryPointsRef.current = [
               ...pendingHistoryPointsRef.current,
               ...addedPoints,
-            ].slice(-60)
+            ].slice(-240)
           } else {
-            setHistoryState((prev) => {
-              if (prev.key !== targetKey || prev.error) return prev
-              const nextData = mergeHistoryPoints(
-                prev.data,
-                addedPoints,
-                windowMs
-              )
-              const nextFetchedAt = Date.now()
-              historyCacheRef.current.set(targetKey, {
-                data: nextData,
-                fetchedAt: nextFetchedAt,
-              })
-              return {
-                ...prev,
-                data: nextData,
-                fetchedAt: nextFetchedAt,
+            const incoming =
+              pendingHistoryPointsRef.current.length > 0
+                ? [...pendingHistoryPointsRef.current.splice(0), ...addedPoints]
+                : addedPoints
+            const rolled = rollupLiveHistory(
+              entry.baseData,
+              entry.openSamples,
+              incoming,
+              {
+                windowMs,
+                baseBucketMs: entry.bucketMs,
+                expectedIntervalMs: reportIntervalMsRef.current,
+                wssIntervalMs: wssIntervalMsRef.current,
+                observedHighFreq: entry.observedHighFreq,
               }
+            )
+            const shouldCommit =
+              rolled.baseChanged || rolled.hasMatureTail || entry.hasMatureTail
+            const nextFetchedAt = shouldCommit ? Date.now() : entry.fetchedAt
+            historyCacheRef.current.set(targetKey, {
+              ...entry,
+              baseData: rolled.baseData,
+              displayData: rolled.displayData,
+              openSamples: rolled.openSamples,
+              observedHighFreq: rolled.observedHighFreq,
+              hasMatureTail: rolled.hasMatureTail,
+              fetchedAt: nextFetchedAt,
             })
+            if (shouldCommit) {
+              setHistoryState((prev) => {
+                if (prev.key !== targetKey || prev.error) return prev
+                return {
+                  ...prev,
+                  data: rolled.displayData,
+                  fetchedAt: nextFetchedAt,
+                }
+              })
+            }
           }
         }
       }
