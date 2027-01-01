@@ -3,7 +3,15 @@ import { describe, it } from 'node:test'
 
 import {
   buildBinarySpeedTicks,
+  buildSeriesPathGeometry,
+  computeInnerNiceTicks,
+  computeLatencyAutoScale,
+  computeNiceLinearScale,
+  computeTimeTicks,
+  computeZeroBasedScale,
   downsampleMultiSeries,
+  findNearestRowIndex,
+  formatAxisNumber,
   formatLossAxis,
   formatSpeedAxis,
   insertGapBreaksWithThreshold,
@@ -159,5 +167,138 @@ describe('chart-utils & format regressions', () => {
     assert.deepEqual(filterDisplayTags(['hi', 'pay as you go', 'HI'], 'hi'), [
       'pay as you go',
     ])
+  })
+
+  it('computes nice linear/zero scales and enforces 25% min-span guardrail for steady latency', () => {
+    const cpuScale = computeZeroBasedScale(0.12, { capTop: 100 })
+    assert.equal(cpuScale.min, 0)
+    assert.ok(cpuScale.max >= 0.12 && cpuScale.max <= 0.25)
+    assert.ok(cpuScale.ticks.length >= 3)
+
+    // CPU/RAM near 100% must cap at 100 instead of overflowing to 120%
+    const nearFull = computeZeroBasedScale(98, { capTop: 100 })
+    assert.equal(nearFull.max, 100)
+    assert.equal(nearFull.min, 0)
+
+    // Steady 128-134ms latency: 25% min-span guardrail keeps span >= ~33.5ms (no fake earthquake)
+    const steadyLatency = computeLatencyAutoScale(128, 134)
+    assert.ok(steadyLatency.min >= 0 && steadyLatency.min <= 128)
+    assert.ok(steadyLatency.max >= 134)
+    assert.ok(
+      steadyLatency.max - steadyLatency.min >= 134 * 0.25,
+      `steady latency span too narrow: ${steadyLatency.min}..${steadyLatency.max}`
+    )
+
+    // Wide 40-180ms latency uses natural data extent
+    const wideLatency = computeLatencyAutoScale(40, 180)
+    assert.ok(wideLatency.min <= 40 && wideLatency.max >= 180)
+
+    // All-zero / invalid latency falls back safely
+    const zeroLatency = computeLatencyAutoScale(Infinity, 0)
+    assert.equal(zeroLatency.min, 0)
+    assert.ok(zeroLatency.max > 0)
+
+    const generic = computeNiceLinearScale(12, 48, 4, true)
+    assert.ok(generic.min <= 12 && generic.max >= 48)
+    for (let i = 1; i < generic.ticks.length; i += 1) {
+      assert.ok(generic.ticks[i]! > generic.ticks[i - 1]!)
+    }
+
+    // Inner nice ticks strictly stay inside exact zoomed [lo, hi] without snapping bounds outward
+    const zoomedTicks = computeInnerNiceTicks(115, 145, 4)
+    assert.ok(zoomedTicks.length >= 2)
+    for (const tk of zoomedTicks) {
+      assert.ok(tk >= 115 && tk <= 145, `tick ${tk} must stay inside [115, 145]`)
+    }
+
+    // Step-aware formatting guarantees unique labels for all-zero loss, tiny loss, tiny load, and zoomed latency
+    assert.deepEqual(
+      [0, 0.5, 1].map((v) => `${formatAxisNumber(v, 0.5)}%`),
+      ['0%', '0.5%', '1%']
+    )
+    assert.deepEqual(
+      [0, 0.05, 0.1, 0.15, 0.2].map((v) => `${formatAxisNumber(v, 0.05)}%`),
+      ['0%', '0.05%', '0.1%', '0.15%', '0.2%']
+    )
+    assert.deepEqual(
+      [129, 129.25, 129.5, 129.75, 130].map((v) => `${formatAxisNumber(v, 0.25)}ms`),
+      ['129ms', '129.25ms', '129.5ms', '129.75ms', '130ms']
+    )
+    assert.deepEqual(
+      [0, 0.00002, 0.00004, 0.00006, 0.00008].map((v) =>
+        formatAxisNumber(v, 0.00002)
+      ),
+      ['0', '0.00002', '0.00004', '0.00006', '0.00008']
+    )
+
+    // Single-carrier intermittent nulls (null, 1, null, 2) must NEVER be falsely bridged during downsampling
+    const carrierRows = Array.from({ length: 40 }, (_, i) => ({
+      t: 1_000 + i * 1_000,
+      ct: 50 as number | null,
+      cm:
+        i === 10 || i === 12
+          ? null
+          : i === 11
+            ? 1
+            : i === 13
+              ? 2
+              : (10 as number | null),
+    }))
+    const ds = downsampleMultiSeries(
+      carrierRows,
+      ['ct', 'cm'],
+      (r) => r.ct === null && r.cm === null,
+      12
+    )
+    const idx1 = ds.findIndex((r) => r.t === 1_000 + 11 * 1_000)
+    const idx2 = ds.findIndex((r) => r.t === 1_000 + 13 * 1_000)
+    if (idx1 !== -1 && idx2 !== -1 && idx2 > idx1) {
+      assert.ok(
+        ds.slice(idx1 + 1, idx2).some((r) => r.cm === null),
+        'downsampling must preserve null separator between cm=1 and cm=2'
+      )
+    }
+  })
+
+  it('generates clock-aligned time ticks, skips gap rows in nearest lookup, and emits isolated dots', () => {
+    const start = 1_798_800_000_000
+    const ticks1h = computeTimeTicks(start, start + 3_600_000, 5)
+    assert.ok(ticks1h.length >= 2)
+    for (let i = 0; i < ticks1h.length; i += 1) {
+      assert.ok(ticks1h[i]! >= start && ticks1h[i]! <= start + 3_600_000)
+      if (i > 0) assert.ok(ticks1h[i]! > ticks1h[i - 1]!)
+    }
+
+    const rows = [
+      { t: 1000, v: 10 as number | null },
+      { t: 2000, v: 20 as number | null },
+      { t: 3000, v: null as number | null }, // gap row
+      { t: 4000, v: 40 as number | null }, // isolated single point between two gaps
+      { t: 5000, v: null as number | null }, // gap row
+      { t: 6000, v: 60 as number | null },
+    ]
+    const hasVal = (r: (typeof rows)[number]) => r.v !== null
+
+    assert.equal(findNearestRowIndex(rows, 2900, hasVal), 1)
+    assert.equal(findNearestRowIndex(rows, 3100, hasVal), 3)
+    assert.equal(findNearestRowIndex(rows, 5000, hasVal), 3)
+    // Out-of-bounds right/left hover (e.g. targetT > lastT when node is offline) must never throw
+    assert.equal(findNearestRowIndex(rows, 99_999, hasVal), 5)
+    assert.equal(findNearestRowIndex(rows, 0, hasVal), 0)
+
+    const geo = buildSeriesPathGeometry(
+      rows,
+      (r) => r.v,
+      (t) => t / 10,
+      (v) => 100 - v,
+      100,
+      true
+    )
+    assert.ok(geo.linePath.startsWith('M100.0,90.0L200.0,80.0'))
+    assert.ok(geo.areaPath.includes('L200.0,100.0L100.0,100.0Z'))
+    // Both t=4000 (isolated between gaps) and t=6000 (isolated trailing point) become visible dots!
+    assert.equal(geo.isolatedDots.length, 2)
+    assert.deepEqual(geo.isolatedDots[0], { x: 400, y: 60 })
+    assert.deepEqual(geo.isolatedDots[1], { x: 600, y: 40 })
   })
 })

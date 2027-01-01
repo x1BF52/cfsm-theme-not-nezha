@@ -83,7 +83,7 @@ https://github.com/x1BF52/cfsm-theme-not-nezha/tree/build
 1. **顶部身份栏**：国旗、节点名、在线状态、分组、运行时长与最后更新时间；
 2. **实时资源卡**：CPU、内存、磁盘、Swap 进度条一目了然；
 3. **双栏键值卡片**：左侧 `系统与硬件`（CPU 型号、GPU 自动解析 JSON 数组、OS、内核、双栈 IP、探针版本），右侧 `运行与网络`（实时网速、累计流量、负载、TCP/UDP 连接、进程数、磁盘 I/O 与全部线路延迟）；
-4. **历史曲线与断线记录**：Recharts 懒加载交互图表，支持 `10分 / 30分 / 1时 / 6时 / 24时 / 7天`，**24 小时内短窗口随 WebSocket 实时滚动**；图表断点与断线分析共用同一阈值，结论完全一致；
+4. **历史曲线与断线记录**：零依赖轻量化 SVG 懒加载交互图表，支持 `10分 / 30分 / 1时 / 6时 / 24时 / 7天`，**24 小时内短窗口按上报周期同口径分桶滚动聚合**，延迟图内置 25% 防地震波最小视距与滚轮纵轴缩放；图表断点与断线分析共用同一阈值，结论完全一致；
 5. **计费与月度流量**：价格、自然日到期倒计时、自动续费与月流量进度条。
 
 ### 4. 靠谱的账本、实时同步与访问安全
@@ -157,7 +157,7 @@ npm run build    # TypeScript 类型检查 + Vite 生产构建
 
 ## 技术栈与开源致谢
 
-- **技术栈**：React 19 · TypeScript · Vite · Tailwind CSS v4 · [shadcn/ui](https://ui.shadcn.com/) · [Recharts](https://recharts.org/) · Lucide Icons
+- **技术栈**：React 19 · TypeScript · Vite · Tailwind CSS v4 · 自研轻量路由/UI/SVG 图表原语 · Lucide Icons
 - **项目起源**：Originally forked from [LanHuangJG/cf-server-monitor-theme-shadcn](https://github.com/LanHuangJG/cf-server-monitor-theme-shadcn)（MIT License），在此基础上完成了数据内核重构、极简视觉改版与 CFSM 2.8.8 协议适配
 - **视觉灵感**：[Nezha Dash v2](https://github.com/hamster1963/nezha-dash-v2)
 - **后端生态**：[CF-Server-Monitor](https://github.com/huilang-me/CF-Server-Monitor)

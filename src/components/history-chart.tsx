@@ -1,15 +1,10 @@
 import * as React from 'react'
-import { Area, AreaChart, CartesianGrid, XAxis, YAxis } from 'recharts'
 
-import { Button } from '@/components/ui/button'
 import {
-  ChartContainer,
-  ChartLegend,
-  ChartLegendContent,
-  ChartTooltip,
-  ChartTooltipContent,
-  type ChartConfig,
-} from '@/components/ui/chart'
+  TimeSeriesChart,
+  type TimeSeriesDefinition,
+} from '@/components/time-series-chart'
+import { Button } from '@/components/ui/button'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import {
@@ -21,10 +16,13 @@ import {
 } from '@/lib/three-net'
 import {
   buildBinarySpeedTicks,
+  computeLatencyAutoScale,
+  computeZeroBasedScale,
   downsampleMultiSeries,
-  formatLossAxis,
+  formatAxisNumber,
   formatSpeedAxis,
   insertGapBreaksWithThreshold,
+  type NumericScale,
 } from '@/lib/chart-utils'
 import { formatSpeed } from '@/lib/format'
 import type { HistoryPoint } from '@/lib/types'
@@ -139,16 +137,6 @@ const finiteOrNull = (v: unknown): number | null => {
     return Number.isFinite(n) ? n : null
   }
   return null
-}
-
-function formatAxis(v: number, suffix = ''): string {
-  if (!Number.isFinite(v)) return ''
-  let text: string
-  if (Math.abs(v) >= 100) text = v.toFixed(0)
-  else if (Math.abs(v) < 1) text = String(Number(v.toFixed(2)))
-  else if (Math.abs(v) < 10) text = String(Number(v.toFixed(1)))
-  else text = v.toFixed(0)
-  return `${text}${suffix}`
 }
 
 interface ChartRow {
@@ -266,12 +254,12 @@ function HistoryChartBase({
   historyFetchedAt?: number | null
   expectedIntervalMs?: number
 }) {
-  const gradId = React.useId().replace(/:/g, '')
   const metrics = React.useMemo(
     () => (showThreeNet ? ALL_METRICS : ALL_METRICS.filter((m) => !m.threeNet)),
     [showThreeNet]
   )
   const [selectedMetric, setMetric] = React.useState<MetricKey>('cpu')
+  const [zoomResetGen, setZoomResetGen] = React.useState(0)
   const metric: MetricKey =
     !showThreeNet && (selectedMetric === 'latency' || selectedMetric === 'loss')
       ? 'cpu'
@@ -373,38 +361,56 @@ function HistoryChartBase({
     [rawData]
   )
 
-  const config: ChartConfig = isNetwork
-    ? {
-        ...(hasNetIn
-          ? { netIn: { label: '下行', color: 'var(--network-ct)' } }
-          : {}),
-        ...(hasNetOut
-          ? { netOut: { label: '上行', color: 'var(--network-cm)' } }
-          : {}),
+  const chartSeries = React.useMemo<TimeSeriesDefinition<ChartRow>[]>(() => {
+    if (isNetwork) {
+      const list: TimeSeriesDefinition<ChartRow>[] = []
+      if (hasNetIn) {
+        list.push({
+          key: 'netIn',
+          label: '下行',
+          color: 'var(--network-ct)',
+          area: true,
+          getValue: (row) => row.netIn,
+        })
       }
-    : isMulti
-      ? Object.fromEntries(
-          presentKeys.map((k) => {
-            const net = (
-              isLoss
-                ? (Object.entries(LOSS_KEY).find(([, v]) => v === k)?.[0] ?? 'ct')
-                : k
-            ) as NetKey
-            return [
-              k,
-              {
-                label: resolveCarrierLabel(net, netNames),
-                color: netColor(net),
-              },
-            ]
-          })
-        )
-      : {
-          [metric]: {
-            label: metrics.find((m) => m.key === metric)?.label ?? metric,
-            color: singleMetricColor(metric),
-          },
+      if (hasNetOut) {
+        list.push({
+          key: 'netOut',
+          label: '上行',
+          color: 'var(--network-cm)',
+          area: true,
+          getValue: (row) => row.netOut,
+        })
+      }
+      return list
+    }
+    if (isMulti) {
+      return presentKeys.map((k) => {
+        const net = (
+          isLoss
+            ? (Object.entries(LOSS_KEY).find(([, v]) => v === k)?.[0] ?? 'ct')
+            : k
+        ) as NetKey
+        return {
+          key: k,
+          label: resolveCarrierLabel(net, netNames),
+          color: netColor(net),
+          area: false,
+          getValue: (row) => row[k],
         }
+      })
+    }
+    const singleKey = metric
+    return [
+      {
+        key: singleKey,
+        label: metrics.find((m) => m.key === singleKey)?.label ?? singleKey,
+        color: singleMetricColor(singleKey),
+        area: true,
+        getValue: (row) => row[singleKey],
+      },
+    ]
+  }, [isNetwork, hasNetIn, hasNetOut, isMulti, presentKeys, isLoss, netNames, metric, metrics])
 
   const hasSeries = React.useMemo(() => {
     if (isMulti) return presentKeys.length > 0
@@ -426,6 +432,8 @@ function HistoryChartBase({
     let netOutSum = 0
     let netOutCount = 0
     let lossMax = 0
+    let latencyMin = Infinity
+    let latencyMax = 0
 
     const lineStats: Record<NetKey, { sum: number; count: number; max: number }> = {
       ct: { sum: 0, count: 0, max: 0 },
@@ -469,6 +477,10 @@ function HistoryChartBase({
             st.sum += v
             st.count += 1
             if (metric === 'loss' && v > lossMax) lossMax = v
+            if (metric === 'latency') {
+              if (v < latencyMin) latencyMin = v
+              if (v > latencyMax) latencyMax = v
+            }
             pushTopN(peaks, { t: row.t, v, tag: resolveCarrierLabel(net, netNames) })
           }
         }
@@ -500,6 +512,8 @@ function HistoryChartBase({
       netOutMax,
       netOutAvg: netOutCount > 0 ? netOutSum / netOutCount : 0,
       lossMax,
+      latencyMin,
+      latencyMax,
       perLine,
     }
   }, [rawData, metric, netNames])
@@ -521,30 +535,51 @@ function HistoryChartBase({
     return stats.peaks.every((p) => new Date(p.t).toDateString() === first)
   }, [stats.peaks])
 
-  const speedTicks = React.useMemo(
-    () =>
-      isNetwork
-        ? buildBinarySpeedTicks(Math.max(stats.netInMax, stats.netOutMax))
-        : undefined,
-    [isNetwork, stats.netInMax, stats.netOutMax]
-  )
+  const yScale = React.useMemo<NumericScale>(() => {
+    if (isNetwork) {
+      const ticks = buildBinarySpeedTicks(
+        Math.max(stats.netInMax, stats.netOutMax)
+      )
+      return {
+        min: 0,
+        max: ticks[ticks.length - 1] ?? 1024,
+        ticks,
+      }
+    }
+    if (isLatency) {
+      return computeLatencyAutoScale(stats.latencyMin, stats.latencyMax)
+    }
+    if (isLoss) {
+      return stats.lossMax > 0
+        ? computeZeroBasedScale(stats.lossMax, { capTop: 100 })
+        : { min: 0, max: 1, ticks: [0, 0.5, 1] }
+    }
+    if (metric === 'cpu' || metric === 'ram') {
+      return computeZeroBasedScale(stats.max, { capTop: 100 })
+    }
+    return computeZeroBasedScale(stats.max)
+  }, [isNetwork, isLatency, isLoss, metric, stats])
 
   // 锁定横轴为当前选中时间窗口，避免节点离线数小时后把末尾空白拉平吞掉
-  const xDomain = React.useMemo<[number | 'dataMin', number | 'dataMax']>(() => {
+  const xDomain = React.useMemo<[number, number]>(() => {
+    const firstT = rawData[0]?.t
+    const lastT = rawData[rawData.length - 1]?.t
     if (historyFetchedAt && Number.isFinite(historyFetchedAt)) {
       const windowStart = historyFetchedAt - hours * 3_600_000
-      const firstT = rawData[0]?.t
-      const lastT = rawData[rawData.length - 1]?.t
       const minT =
         firstT !== undefined ? Math.min(windowStart, firstT) : windowStart
       const maxT =
         lastT !== undefined ? Math.max(historyFetchedAt, lastT) : historyFetchedAt
-      return [minT, maxT]
+      return maxT > minT ? [minT, maxT] : [minT, minT + 60_000]
     }
-    return ['dataMin', 'dataMax']
+    if (firstT !== undefined && lastT !== undefined) {
+      return lastT > firstT
+        ? [firstT, lastT]
+        : [firstT - 30_000, lastT + 30_000]
+    }
+    return [0, Math.max(60_000, hours * 3_600_000)]
   }, [historyFetchedAt, hours, rawData])
 
-  const showStaticDot = rawData.length <= 2
   const allZeroLoss = isLoss && stats.lossMax === 0
 
   return (
@@ -553,7 +588,10 @@ function HistoryChartBase({
       <div className="flex flex-col gap-2 md:flex-row md:items-center md:justify-between">
         <Tabs
           value={metric}
-          onValueChange={(v) => setMetric(v as MetricKey)}
+          onValueChange={(v) => {
+            setMetric(v as MetricKey)
+            setZoomResetGen((n) => n + 1)
+          }}
           className="w-full md:w-auto"
         >
           <TabsList
@@ -576,7 +614,10 @@ function HistoryChartBase({
 
         <Tabs
           value={String(hours)}
-          onValueChange={(v) => onHoursChange(Number(v))}
+          onValueChange={(v) => {
+            onHoursChange(Number(v))
+            setZoomResetGen((n) => n + 1)
+          }}
           className="w-full md:w-auto"
         >
           <TabsList
@@ -620,207 +661,37 @@ function HistoryChartBase({
             当前指标暂无采样数据
           </div>
         ) : (
-          <ChartContainer config={config} className="aspect-auto h-full w-full">
-            <AreaChart
-              data={plotData}
-              margin={{ top: 8, right: 8, bottom: 0, left: 0 }}
-            >
-              <defs>
-                <linearGradient
-                  id={`${gradId}-single`}
-                  x1="0"
-                  y1="0"
-                  x2="0"
-                  y2="1"
-                >
-                  <stop
-                    offset="0%"
-                    stopColor={`var(--color-${metric})`}
-                    stopOpacity={0.2}
-                  />
-                  <stop
-                    offset="100%"
-                    stopColor={`var(--color-${metric})`}
-                    stopOpacity={0.01}
-                  />
-                </linearGradient>
-                <linearGradient
-                  id={`${gradId}-in`}
-                  x1="0"
-                  y1="0"
-                  x2="0"
-                  y2="1"
-                >
-                  <stop
-                    offset="0%"
-                    stopColor="var(--color-netIn)"
-                    stopOpacity={0.18}
-                  />
-                  <stop
-                    offset="100%"
-                    stopColor="var(--color-netIn)"
-                    stopOpacity={0.01}
-                  />
-                </linearGradient>
-                <linearGradient
-                  id={`${gradId}-out`}
-                  x1="0"
-                  y1="0"
-                  x2="0"
-                  y2="1"
-                >
-                  <stop
-                    offset="0%"
-                    stopColor="var(--color-netOut)"
-                    stopOpacity={0.16}
-                  />
-                  <stop
-                    offset="100%"
-                    stopColor="var(--color-netOut)"
-                    stopOpacity={0.01}
-                  />
-                </linearGradient>
-              </defs>
-              <CartesianGrid
-                vertical={false}
-                strokeDasharray="3 3"
-                strokeOpacity={0.45}
-              />
-              <XAxis
-                dataKey="t"
-                type="number"
-                domain={xDomain}
-                tickFormatter={(v: number) => timeLabel(v, hours)}
-                tickLine={false}
-                tickSize={0}
-                axisLine={false}
-                tickMargin={8}
-                minTickGap={44}
-                padding={{ left: 4, right: 4 }}
-                tick={{ fontSize: 11 }}
-              />
-              <YAxis
-                tickLine={false}
-                tickSize={0}
-                axisLine={false}
-                width={isNetwork ? 52 : isLatency ? 48 : 40}
-                tickMargin={6}
-                tick={{ fontSize: 11 }}
-                ticks={speedTicks}
-                domain={
-                  speedTicks
-                    ? [0, speedTicks[speedTicks.length - 1] ?? 'auto']
-                    : isLatency
-                      ? ['auto', 'auto']
-                      : isLoss
-                        ? [0, stats.lossMax > 0 ? 'auto' : 1]
-                        : undefined
-                }
-                tickFormatter={(v: number) =>
-                  isNetwork
-                    ? formatSpeedAxis(v)
-                    : isLatency
-                      ? `${Math.round(v)}ms`
-                      : isLoss
-                        ? formatLossAxis(v, stats.lossMax)
-                        : metric === 'cpu' || metric === 'ram'
-                          ? formatAxis(v, '%')
-                          : formatAxis(v)
-                }
-              />
-              <ChartTooltip
-                cursor={{
-                  stroke: 'var(--border)',
-                  strokeWidth: 1,
-                  strokeDasharray: '3 3',
-                }}
-                content={
-                  <ChartTooltipContent
-                    indicator="line"
-                    labelFormatter={(v) =>
-                      new Date(Number(v)).toLocaleString('zh-CN')
-                    }
-                    formatter={(value) =>
-                      isNetwork
-                        ? formatSpeed(Number(value))
-                        : isLatency
-                          ? `${Number(value).toFixed(1)} ms`
-                          : isLoss
-                            ? `${Number(value).toFixed(1)}%`
-                            : `${Number(value).toFixed(metric === 'load' ? 2 : 1)}${metric === 'cpu' || metric === 'ram' ? '%' : ''}`
-                    }
-                  />
-                }
-              />
-              {isNetwork ? (
-                <>
-                  {hasNetIn && (
-                    <Area
-                      type="linear"
-                      dataKey="netIn"
-                      stroke="var(--color-netIn)"
-                      fill={`url(#${gradId}-in)`}
-                      strokeWidth={1.75}
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                      dot={showStaticDot ? { r: 2.5 } : false}
-                      activeDot={{ r: 3.5, strokeWidth: 2, stroke: 'var(--card)' }}
-                      isAnimationActive={false}
-                    />
-                  )}
-                  {hasNetOut && (
-                    <Area
-                      type="linear"
-                      dataKey="netOut"
-                      stroke="var(--color-netOut)"
-                      fill={`url(#${gradId}-out)`}
-                      strokeWidth={1.75}
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                      dot={showStaticDot ? { r: 2.5 } : false}
-                      activeDot={{ r: 3.5, strokeWidth: 2, stroke: 'var(--card)' }}
-                      isAnimationActive={false}
-                    />
-                  )}
-                </>
-              ) : isMulti ? (
-                <>
-                  {presentKeys.map((key) => (
-                    <Area
-                      key={key}
-                      type="linear"
-                      dataKey={key}
-                      stroke={`var(--color-${key})`}
-                      fill="transparent"
-                      fillOpacity={0}
-                      strokeWidth={1.75}
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                      dot={showStaticDot ? { r: 2.5 } : false}
-                      activeDot={{ r: 3.5, strokeWidth: 2, stroke: 'var(--card)' }}
-                      isAnimationActive={false}
-                    />
-                  ))}
-                </>
-              ) : (
-                <Area
-                  type="linear"
-                  dataKey={metric}
-                  stroke={`var(--color-${metric})`}
-                  fill={`url(#${gradId}-single)`}
-                  strokeWidth={1.75}
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  dot={showStaticDot ? { r: 2.5 } : false}
-                  activeDot={{ r: 3.5, strokeWidth: 2, stroke: 'var(--card)' }}
-                  isAnimationActive={false}
-                />
-              )}
-              {(isNetwork || isMulti) && (
-                <ChartLegend content={<ChartLegendContent />} />
-              )}
-            </AreaChart>
-          </ChartContainer>
+          <TimeSeriesChart
+            rows={plotData}
+            series={chartSeries}
+            xDomain={xDomain}
+            yScale={yScale}
+            yAxisWidth={isNetwork ? 52 : isLatency ? 48 : 42}
+            showLegend={isNetwork || isMulti}
+            allowYZoom={isLatency}
+            resetKey={`${metric}:${hours}:${zoomResetGen}`}
+            formatXTick={(v) => timeLabel(v, hours)}
+            formatYTick={(v, step) =>
+              isNetwork
+                ? formatSpeedAxis(v)
+                : isLatency
+                  ? `${formatAxisNumber(v, step)}ms`
+                  : isLoss || metric === 'cpu' || metric === 'ram'
+                    ? `${formatAxisNumber(v, step)}%`
+                    : formatAxisNumber(v, step)
+            }
+            formatTooltipTime={(v) => new Date(v).toLocaleString('zh-CN')}
+            formatTooltipValue={(v) =>
+              isNetwork
+                ? formatSpeed(v)
+                : isLatency
+                  ? `${v.toFixed(1)} ms`
+                  : isLoss
+                    ? `${v.toFixed(1)}%`
+                    : `${v.toFixed(metric === 'load' ? 2 : 1)}${metric === 'cpu' || metric === 'ram' ? '%' : ''}`
+            }
+            ariaLabel={`${metrics.find((m) => m.key === metric)?.label ?? metric} 历史曲线`}
+          />
         )}
       </div>
 
